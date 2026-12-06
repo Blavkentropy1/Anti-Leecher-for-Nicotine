@@ -1,5 +1,5 @@
-Version = "2025-11-30"
+Version = "2025-11-24"
 Authors = ['BlavkEntropy1']
 Name = "Anti-Leecher for Nicotine"
-Description = "Say goodbye to the Scummy Leechers... Now with Suspcious Detector and unban's them if there not scummy anymore"
+Description = "Say goodbye to the Scummy Leechers... Now with Suspicious Detector"
 Prefix = "MLD"

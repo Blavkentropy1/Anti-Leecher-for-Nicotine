@@ -1,14 +1,40 @@
-# This software is provided "as-is", without any express or implied warranty.
-# You can use it, modify it, and distribute it freely for any purpose.
-
+# COPYRIGHT (C) 2025 BlavkEntropy1
+# COPYRIGHT (C) 2020-2024 Nicotine+ Contributors
+# COPYRIGHT (C) 2011 quinox <quinox@users.sf.net>
+#
+# Based on the Leech Detector plugin bundled with Nicotine+.
+#
+# GNU GENERAL PUBLIC LICENSE
+#    Version 3, 29 June 2007
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 from pynicotine.pluginsystem import BasePlugin
+
 
 class Plugin(BasePlugin):
 
     PLACEHOLDERS = {
         "%files%": "num_files",
         "%folders%": "num_folders",
+    }
+
+    SUS_PATTERN_SETTINGS = {
+        "sus_pattern_500_25": (500, 25),
+        "sus_pattern_1000_50": (1000, 50),
+        "sus_pattern_1500_75": (1500, 75),
+        "sus_pattern_2000_100": (2000, 100),
     }
 
     def __init__(self, *args, **kwargs):
@@ -28,13 +54,14 @@ class Plugin(BasePlugin):
             "sus_pattern_1000_50": True,
             "sus_pattern_1500_75": False,
             "sus_pattern_2000_100": False,
-            "auto_unban": True,           # GUI toggle for auto unban/unignore
+            "auto_unban": True,
             "detected_leechers": []
         }
 
         self.metasettings = {
             "message": {
-                "description": ("Private chat message to send to leechers."),
+                "description": ("Private chat message to send to leechers. Each line is sent as a separate "
+                                "message, too many lines may get you temporarily banned for spam!"),
                 "type": "textview"
             },
             "open_private_chat": {
@@ -46,168 +73,60 @@ class Plugin(BasePlugin):
             "send_message_to_leechers": {"description": "Send PM to leechers", "type": "bool"},
             "ban_leechers": {"description": "Ban leechers", "type": "bool"},
             "ignore_leechers": {"description": "Ignore leechers", "type": "bool"},
+            "ban_block_ip": {"description": "Block leecher IP", "type": "bool"},
             "enable_sus_detector": {"description": "Detect suspicious sharing patterns", "type": "bool"},
             "sus_pattern_500_25": {"description": "500 files / 25 folders", "type": "bool"},
             "sus_pattern_1000_50": {"description": "1000 files / 50 folders", "type": "bool"},
             "sus_pattern_1500_75": {"description": "1500 files / 75 folders", "type": "bool"},
             "sus_pattern_2000_100": {"description": "2000 files / 100 folders", "type": "bool"},
-            "ban_block_ip": {"description": "Block leecher IP (if known)", "type": "bool"},
             "auto_unban": {
-                "description": "Automatically unban/unignore users when they start sharing enough",
-                "type": "bool",
-                "default": True
+                "description": "Automatically unban/unignore detected leechers when they start sharing enough",
+                "type": "bool"
+            },
+            "detected_leechers": {
+                "description": "Detected leechers",
+                "type": "list string"
             }
         }
 
         self.probed_users = {}
+        self.sus_patterns = set()
 
     def loaded_notification(self):
         # Enforce minimum requirements
         self.settings["num_files"] = max(
-            self.settings["num_files"],
-            self.metasettings["num_files"]["minimum"]
-        )
+            self.settings["num_files"], self.metasettings["num_files"]["minimum"])
         self.settings["num_folders"] = max(
-            self.settings["num_folders"],
-            self.metasettings["num_folders"]["minimum"]
+            self.settings["num_folders"], self.metasettings["num_folders"]["minimum"])
+
+        # Drop duplicates left over from older versions
+        self.settings["detected_leechers"] = list(dict.fromkeys(self.settings["detected_leechers"]))
+
+        self.sus_patterns = {
+            pattern for key, pattern in self.SUS_PATTERN_SETTINGS.items() if self.settings[key]
+        }
+
+        self.log(
+            "Requiring %d files in %d folders. Suspicious patterns: %s",
+            (self.settings["num_files"], self.settings["num_folders"], sorted(self.sus_patterns) or "none")
         )
 
-        # Load suspicious patterns
-        self.settings["sus_patterns"] = []
-        if self.settings["sus_pattern_1000_50"]:
-            self.settings["sus_patterns"].append((1000, 50))
-        if self.settings["sus_pattern_2000_100"]:
-            self.settings["sus_patterns"].append((2000, 100))
-        if self.settings["sus_pattern_1500_75"]:
-            self.settings["sus_patterns"].append((1500, 75))
-        if self.settings["sus_pattern_500_25"]:
-            self.settings["sus_patterns"].append((500, 25))
-
-        self.log("Suspicious patterns loaded: %s", self.settings["sus_patterns"])
+    # Actions #
 
     def send_pm(self, user):
-        if not self.settings.get("send_message_to_leechers") or not self.settings.get("message"):
+        if not self.settings["message"]:
             return
 
         for line in self.settings["message"].splitlines():
             for placeholder, option_key in self.PLACEHOLDERS.items():
-                line = line.replace(placeholder, str(self.settings.get(option_key, 0)))
+                line = line.replace(placeholder, str(self.settings[option_key]))
 
             try:
-                self.send_private(
-                    user,
-                    line,
-                    show_ui=self.settings.get("open_private_chat", False),
-                    switch_page=False
-                )
-            except Exception as e:
-                self.log("Failed to send PM to %s: %s", (user, e))
+                self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
+            except Exception as error:
+                self.log("Failed to send PM to %s: %s", (user, error))
 
-    def block_ip(self, user):
-        stats = getattr(self.core.users, "watched", {}).get(user)
-        if stats and getattr(stats, "ip_address", None):
-            ip = stats.ip_address
-            ip_list = getattr(self.core.config.sections.get("server", {}), "ipblocklist", {})
-            ip_list[ip] = user
-            self.log("Blocked IP: %s", ip)
-        else:
-            self.log("IP block failed: No IP for %s", user)
-
-    def unban_and_unignore_if_okay(self, user, num_files, num_folders):
-        """
-        Automatically unban/unignore users if they meet the sharing requirements.
-        Controlled by the 'auto_unban' GUI setting.
-        """
-        if not self.settings.get("auto_unban", True):
-            return
-
-        is_okay = (
-            num_files >= self.settings["num_files"]
-            and num_folders >= self.settings["num_folders"]
-        )
-
-        if not is_okay and user not in self.core.buddies.users:
-            return
-
-        if self.core.network_filter.is_user_banned(user):
-            self.core.network_filter.unban_user(user)
-            self.log("User '%s' was banned but now meets requirements. Unbanned.", user)
-
-        if self.core.network_filter.is_user_ignored(user):
-            self.core.network_filter.unignore_user(user)
-            self.log("User '%s' was ignored but now meets requirements. Unignored.", user)
-
-    def check_user(self, user, num_files, num_folders):
-        num_files = num_files or 0
-        num_folders = num_folders or 0
-
-        if user not in self.probed_users:
-            return
-
-        if self.probed_users[user] == "okay":
-            return
-
-        # Suspicious pattern detector
-        if self.settings.get("enable_sus_detector"):
-            for pf, pd in self.settings["sus_patterns"]:
-                if num_files == pf and num_folders == pd:
-                    actions = []
-                    if self.settings["ban_leechers"]:
-                        self.core.network_filter.ban_user(user)
-                        actions.append("banned")
-                    if self.settings["ignore_leechers"]:
-                        self.core.network_filter.ignore_user(user)
-                        actions.append("ignored")
-                    if self.settings["ban_block_ip"]:
-                        self.block_ip(user)
-                        actions.append("IP blocked")
-                    if self.settings["send_message_to_leechers"]:
-                        self.send_pm(user)
-                        actions.append("messaged")
-
-                    self.probed_users[user] = "processed_leecher"
-                    self.settings["detected_leechers"].append(user)
-
-                    self.log(
-                        "Suspicious user %s: %d files, %d folders. %s",
-                        (user, pf, pd, ", ".join(actions))
-                    )
-                    return
-
-        # Normal share check
-        is_okay = (
-            num_files >= self.settings["num_files"]
-            and num_folders >= self.settings["num_folders"]
-        )
-
-        if is_okay or user in self.core.buddies.users:
-
-            if user in self.settings["detected_leechers"]:
-                self.settings["detected_leechers"].remove(user)
-
-            self.probed_users[user] = "okay"
-
-            self.log("User %s meets requirements (%d files, %d folders).",
-                     (user, num_files, num_folders))
-
-            # Auto unban/unignore if enabled
-            self.unban_and_unignore_if_okay(user, num_files, num_folders)
-            return
-
-        # Not OK → check next state
-        if not self.probed_users[user].startswith("requesting"):
-            return
-
-        if user in self.settings["detected_leechers"]:
-            self.probed_users[user] = "processed_leecher"
-            return
-
-        if (num_files <= 0 or num_folders <= 0) and self.probed_users[user] != "requesting_shares":
-            self.log("User %s shows 0 shares; requesting full share list…", user)
-            self.probed_users[user] = "requesting_shares"
-            self.core.userbrowse.request_user_shares(user)
-            return
-
+    def punish(self, user, reason):
         actions = []
 
         if self.settings["ban_leechers"]:
@@ -219,43 +138,120 @@ class Plugin(BasePlugin):
             actions.append("ignored")
 
         if self.settings["ban_block_ip"]:
-            self.block_ip(user)
+            # Requests the IP address from the server if it isn't known yet
+            self.core.network_filter.ban_user_ip(user)
             actions.append("IP blocked")
 
         if self.settings["send_message_to_leechers"]:
             self.send_pm(user)
             actions.append("messaged")
 
-        self.probed_users[user] = "pending_leecher"
-        self.settings["detected_leechers"].append(user)
+        self.probed_users[user] = "processed_leecher"
 
-        self.log(
-            "Leecher detected: %s — %d files / %d folders. %s.",
-            (user, num_files, num_folders, ", ".join(actions))
-        )
+        if user not in self.settings["detected_leechers"]:
+            self.settings["detected_leechers"].append(user)
+
+        self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
+
+    def accept(self, user, num_files, num_folders, is_buddy=False):
+        was_detected = user in self.settings["detected_leechers"]
+
+        if was_detected:
+            self.settings["detected_leechers"].remove(user)
+
+        self.probed_users[user] = "okay"
+
+        if is_buddy:
+            self.log("Buddy %s is sharing %d files in %d folders. Not complaining.",
+                     (user, num_files, num_folders))
+        else:
+            self.log("User %s meets requirements (%d files, %d folders).", (user, num_files, num_folders))
+
+        # Only undo bans this plugin made, never manual ones
+        if was_detected and self.settings["auto_unban"]:
+            self.undo_punishment(user)
+
+    def undo_punishment(self, user):
+        network_filter = self.core.network_filter
+
+        if network_filter.is_user_banned(user):
+            network_filter.unban_user(user)
+            self.log("Detected leecher %s now meets requirements. Unbanned.", user)
+
+        if network_filter.is_user_ignored(user):
+            network_filter.unignore_user(user)
+            self.log("Detected leecher %s now meets requirements. Unignored.", user)
+
+        if network_filter.is_user_ip_banned(user):
+            network_filter.unban_user_ip(user)
+            self.log("Detected leecher %s now meets requirements. IP unblocked.", user)
+
+    # Detection #
+
+    def check_user(self, user, num_files, num_folders, source="server"):
+        num_files = num_files or 0
+        num_folders = num_folders or 0
+        state = self.probed_users.get(user)
+
+        if state is None or state == "okay":
+            # Not watching this user, or already accepted
+            return
+
+        if state == "requesting_shares" and source != "peer":
+            # Waiting for the real numbers from the peer, ignore server stats
+            return
+
+        if user in self.core.buddies.users:
+            self.accept(user, num_files, num_folders, is_buddy=True)
+            return
+
+        if self.settings["enable_sus_detector"] and (num_files, num_folders) in self.sus_patterns:
+            if state.startswith("requesting"):
+                self.punish(user, "Suspicious share pattern (%d files / %d folders)" % (num_files, num_folders))
+            return
+
+        if num_files >= self.settings["num_files"] and num_folders >= self.settings["num_folders"]:
+            self.accept(user, num_files, num_folders)
+            return
+
+        if not state.startswith("requesting"):
+            # Already dealt with this session
+            return
+
+        if user in self.settings["detected_leechers"]:
+            # Already dealt with in a previous session
+            self.probed_users[user] = "processed_leecher"
+            return
+
+        if (num_files <= 0 or num_folders <= 0) and state != "requesting_shares":
+            # SoulseekQt only sends its share counts to the server on startup,
+            # so verify the real numbers with the peer
+            self.log("User %s shows 0 shares; requesting share list to verify…", user)
+            self.probed_users[user] = "requesting_shares"
+            self.core.userbrowse.request_user_shares(user)
+            return
+
+        self.punish(user, "Leecher detected (%d files / %d folders)" % (num_files, num_folders))
+
+    # Notifications #
 
     def upload_queued_notification(self, user, virtual_path, real_path):
         if user in self.probed_users:
             return
 
         self.probed_users[user] = "requesting_stats"
-        stats = self.core.users.watched.get(user)
 
-        if stats:
-            self.check_user(user,
-                            num_files=getattr(stats, "files", 0),
-                            num_folders=getattr(stats, "folders", 0))
+        if user not in self.core.users.watched:
+            # Transfer manager will request the stats from the server shortly
+            return
+
+        # Cached stats may be outdated, request fresh ones
+        self.core.users.request_user_stats(user)
 
     def user_stats_notification(self, user, stats):
         self.check_user(
             user,
             num_files=stats.get("files", 0),
-            num_folders=stats.get("dirs", 0)
+            num_folders=stats.get("dirs", 0),
+            source=stats.get("source", "server")
         )
-
-    def upload_finished_notification(self, user, *_):
-        if user not in self.probed_users:
-            return
-        if self.probed_users[user] != "pending_leecher":
-            return
-        self.probed_users[user] = "processed_leecher"
