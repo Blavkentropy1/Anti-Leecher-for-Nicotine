@@ -20,6 +20,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
 
 
@@ -92,6 +93,11 @@ class Plugin(BasePlugin):
         self.probed_users = {}
         self.sus_patterns = set()
 
+        # Last known contents of the detected leechers list, used to spot
+        # users removed by hand in the plugin settings
+        self.known_leechers = set()
+        self.sync_timer_id = None
+
     def loaded_notification(self):
         # Enforce minimum requirements
         self.settings["num_files"] = max(
@@ -110,6 +116,27 @@ class Plugin(BasePlugin):
             "Requiring %d files in %d folders. Suspicious patterns: %s",
             (self.settings["num_files"], self.settings["num_folders"], sorted(self.sus_patterns) or "none")
         )
+
+        # Nicotine+ doesn't notify plugins when their settings are saved,
+        # so check the detected leechers list for removals periodically
+        self.known_leechers = set(self.settings["detected_leechers"])
+        self.sync_timer_id = events.schedule(delay=2, callback=self.sync_detected_leechers, repeat=True)
+
+    def disable(self):
+        if self.sync_timer_id is not None:
+            events.cancel_scheduled(self.sync_timer_id)
+            self.sync_timer_id = None
+
+    def sync_detected_leechers(self):
+        current = set(self.settings["detected_leechers"])
+        removed = self.known_leechers - current
+        self.known_leechers = current
+
+        for user in removed:
+            # Don't punish the user again this session
+            self.probed_users[user] = "okay"
+            self.log("%s was removed from the detected leechers list.", user)
+            self.undo_punishment(user, "Removed from detected leechers list")
 
     # Actions #
 
@@ -151,6 +178,8 @@ class Plugin(BasePlugin):
         if user not in self.settings["detected_leechers"]:
             self.settings["detected_leechers"].append(user)
 
+        self.known_leechers.add(user)
+
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
 
     def accept(self, user, num_files, num_folders, is_buddy=False):
@@ -158,6 +187,9 @@ class Plugin(BasePlugin):
 
         if was_detected:
             self.settings["detected_leechers"].remove(user)
+
+        # Removed by the plugin itself, not by hand
+        self.known_leechers.discard(user)
 
         self.probed_users[user] = "okay"
 
@@ -169,22 +201,26 @@ class Plugin(BasePlugin):
 
         # Only undo bans this plugin made, never manual ones
         if was_detected and self.settings["auto_unban"]:
-            self.undo_punishment(user)
+            self.undo_punishment(user, "Now meets requirements")
 
-    def undo_punishment(self, user):
+    def undo_punishment(self, user, reason):
         network_filter = self.core.network_filter
+        actions = []
 
         if network_filter.is_user_banned(user):
             network_filter.unban_user(user)
-            self.log("Detected leecher %s now meets requirements. Unbanned.", user)
+            actions.append("unbanned")
 
         if network_filter.is_user_ignored(user):
             network_filter.unignore_user(user)
-            self.log("Detected leecher %s now meets requirements. Unignored.", user)
+            actions.append("unignored")
 
         if network_filter.is_user_ip_banned(user):
             network_filter.unban_user_ip(user)
-            self.log("Detected leecher %s now meets requirements. IP unblocked.", user)
+            actions.append("IP unblocked")
+
+        if actions:
+            self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions)))
 
     # Detection #
 
