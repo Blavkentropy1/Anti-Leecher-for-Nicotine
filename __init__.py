@@ -3,6 +3,8 @@
 # COPYRIGHT (C) 2011 quinox <quinox@users.sf.net>
 #
 # Based on the Leech Detector plugin bundled with Nicotine+.
+# Bot detection and minimum speed monitor adapted from AL++ (C0unt_Zer0, BlavkEntropy1).
+# Thanks to Reddit user u/saab_gobbler.
 #
 # GNU GENERAL PUBLIC LICENSE
 #    Version 3, 29 June 2007
@@ -20,6 +22,8 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import time
+
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
 
@@ -30,6 +34,17 @@ class Plugin(BasePlugin):
         "%files%": "num_files",
         "%folders%": "num_folders",
     }
+
+    # Timer
+    CHECK_INTERVAL = 1.0         # seconds between ticks
+    IDLE_RESET = 300.0           # forget a user's speed counter after this long without active uploads
+
+    TIME_UNITS = {"seconds": 1.0, "minutes": 60.0, "hours": 3600.0}
+    SPEED_UNITS = {"kb/s": 1024.0, "mb/s": 1024.0 * 1024.0}
+    SIZE_UNITS = {"mb": 1024.0 * 1024.0, "gb": 1024.0 * 1024.0 * 1024.0}
+
+    # Upload statuses that count as "queued by the user" for the speed check threshold
+    PENDING_STATUSES = ("queued", "getting status", "transferring")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -46,8 +61,32 @@ class Plugin(BasePlugin):
             "enable_sus_detector": True,
             "sus_pattern_1000_50": True,
             "sus_custom_patterns": [],
+            "sus_divisible_by_25": False,
+            "sus_more_folders_than_files": False,
+            "ban_circumvention": True,
+            "circumvention_window": 10,
+            "sus_username_u13": False,
+            "bot_username_prefixes": [],
             "auto_unban": True,
-            "detected_leechers": []
+            "detected_leechers": [],
+
+            # Minimum speed check
+            "speed_ban": False,
+            "speed_ignore": False,
+            "speed_period": "120",
+            "speed_period_unit": "Seconds",
+            "speed_min": "5",
+            "speed_unit": "KB/s",
+            "speed_exempt_buddies": True,
+            "speed_require_threshold": False,
+            "speed_min_downloads": 10,
+            "speed_min_size": "1",
+            "speed_min_size_unit": "GB",
+            "speed_unban": False,
+            "speed_unban_time": "60",
+            "speed_unban_unit": "Minutes",
+            "speed_send_message": False,
+            "speed_message": "Your download speed is too low, you have been temporarily banned. Please try again later."
         }
 
         self.metasettings = {
@@ -79,23 +118,122 @@ class Plugin(BasePlugin):
             "sus_custom_patterns": {
                 "description": "Custom suspicious patterns, one per entry as files/folders (e.g. 1500/75)",
                 "type": "list string"
+            },
+            "sus_divisible_by_25": {
+                "description": "File AND folder counts both divisible by 25 (e.g. 150/25, 1000/100)",
+                "type": "bool"
+            },
+            "sus_more_folders_than_files": {
+                "description": "More folders than files",
+                "type": "bool"
+            },
+            "ban_circumvention": {
+                "description": ("Keep suspicious users banned if they change their file/folder counts "
+                                "shortly after being flagged"),
+                "type": "bool"
+            },
+            "circumvention_window": {
+                "description": "Ban circumvention window (seconds after being flagged):",
+                "type": "int",
+                "minimum": 1
+            },
+            "sus_username_u13": {
+                "description": "Treat 13-character usernames starting with 'u' as bots",
+                "type": "bool"
+            },
+            "bot_username_prefixes": {
+                "description": "Bot username prefixes (e.g. optbatch, musicpilot, slsk_):",
+                "type": "list string"
+            },
+
+            # Minimum speed check
+            "speed_ban": {
+                "description": "Ban users whose average download speed from you is too low",
+                "type": "bool"
+            },
+            "speed_ignore": {
+                "description": "Ignore users whose average download speed from you is too low",
+                "type": "bool"
+            },
+            "speed_period": {"description": "Length of speed check:", "type": "string"},
+            "speed_period_unit": {
+                "description": "Time unit:",
+                "type": "dropdown",
+                "options": ("Seconds", "Minutes", "Hours")
+            },
+            "speed_min": {"description": "Minimum download speed:", "type": "string"},
+            "speed_unit": {
+                "description": "Speed unit:",
+                "type": "dropdown",
+                "options": ("KB/s", "MB/s")
+            },
+            "speed_exempt_buddies": {"description": "Never speed ban buddies", "type": "bool"},
+            "speed_require_threshold": {
+                "description": "Only enforce speed bans if number or size of queued downloads is above the threshold",
+                "type": "bool"
+            },
+            "speed_min_downloads": {"description": "Number of downloads:", "type": "int", "minimum": 0},
+            "speed_min_size": {"description": "Total size of downloads:", "type": "string"},
+            "speed_min_size_unit": {
+                "description": "Size unit:",
+                "type": "dropdown",
+                "options": ("MB", "GB")
+            },
+            "speed_unban": {
+                "description": "Unban after set amount of time (speed bans only, Nicotine+ must stay open)",
+                "type": "bool"
+            },
+            "speed_unban_time": {"description": "Amount of time:", "type": "string"},
+            "speed_unban_unit": {
+                "description": "Time unit:",
+                "type": "dropdown",
+                "options": ("Minutes", "Hours")
+            },
+            "speed_send_message": {
+                "description": "Send a PM to users who are too slow (works without ban/ignore)",
+                "type": "bool"
+            },
+            "speed_message": {
+                "description": "Private message to send to users who are too slow:",
+                "type": "textview"
             }
         }
 
         self.probed_users = {}
         self.invalid_patterns_logged = set()
 
+        # Ban circumvention
+        self.pattern_flagged = {}         # user -> (files, folders, time) when flagged as suspicious
+        self.circumventing_users = set()  # users caught changing their counts to dodge the check
+
         # Last known contents of the detected leechers list, used to spot
         # users removed by hand in the plugin settings
         self.known_leechers = set()
-        self.sync_timer_id = None
+        self.timer_id = None
+
+        # Minimum speed check state
+        self.user_states = {}      # user -> measurement window state
+        self.pending_unbans = {}   # user -> (unban time, banned by speed check, ignored by speed check)
+        self.messaged_users = {}   # user -> seconds idle, for users already messaged by a message-only speed check
+        self.offsets = {}          # id(transfer) -> last seen byte offset
+        self.last_tick = None
+        self.warned_invalid = False
 
     def loaded_notification(self):
+        # Nicotine+ names plugins after their folder. A leading space makes the
+        # saved settings line start with whitespace, which the config parser
+        # reads as a continuation of the previous line, so settings are lost
+        # on every restart.
+        if self.internal_name and self.internal_name != self.internal_name.strip():
+            self.log(
+                "WARNING: the plugin folder name '%s' starts or ends with a space. Settings will NOT be "
+                "saved between restarts. Remove the space from the folder name and re-enable the plugin.",
+                self.internal_name
+            )
+
         # Enforce minimum requirements
-        self.settings["num_files"] = max(
-            self.settings["num_files"], self.metasettings["num_files"]["minimum"])
-        self.settings["num_folders"] = max(
-            self.settings["num_folders"], self.metasettings["num_folders"]["minimum"])
+        for key in ("num_files", "num_folders", "circumvention_window"):
+            self.settings[key] = max(self.settings[key], self.metasettings[key]["minimum"])
 
         # Drop duplicates left over from older versions
         self.settings["detected_leechers"] = list(dict.fromkeys(self.settings["detected_leechers"]))
@@ -109,12 +247,26 @@ class Plugin(BasePlugin):
         # Nicotine+ doesn't notify plugins when their settings are saved,
         # so check the detected leechers list for removals periodically
         self.known_leechers = set(self.settings["detected_leechers"])
-        self.sync_timer_id = events.schedule(delay=2, callback=self.sync_detected_leechers, repeat=True)
+        self.last_tick = time.monotonic()
+        self.timer_id = events.schedule(delay=self.CHECK_INTERVAL, callback=self.tick, repeat=True)
 
     def disable(self):
-        if self.sync_timer_id is not None:
-            events.cancel_scheduled(self.sync_timer_id)
-            self.sync_timer_id = None
+        if self.timer_id is not None:
+            events.cancel_scheduled(self.timer_id)
+            self.timer_id = None
+
+        self.user_states.clear()
+        self.offsets.clear()
+        self.pending_unbans.clear()
+        self.messaged_users.clear()
+
+    def tick(self):
+        try:
+            self.sync_detected_leechers()
+            self.process_unbans()
+            self.check_speeds()
+        except Exception as error:
+            self.log("Timer error: %s", error)
 
     def sync_detected_leechers(self):
         current = set(self.settings["detected_leechers"])
@@ -124,6 +276,8 @@ class Plugin(BasePlugin):
         for user in removed:
             # Don't punish the user again this session
             self.probed_users[user] = "okay"
+            self.pattern_flagged.pop(user, None)
+            self.circumventing_users.discard(user)
             self.log("%s was removed from the detected leechers list.", user)
             self.undo_punishment(user, "Removed from detected leechers list")
 
@@ -152,20 +306,57 @@ class Plugin(BasePlugin):
 
         return patterns
 
+    def is_sus_counts(self, num_files, num_folders):
+        """True if the share counts match an enabled suspicious pattern."""
+
+        if not self.settings["enable_sus_detector"]:
+            return False
+
+        if (num_files, num_folders) in self.get_sus_patterns():
+            return True
+
+        # 0 just means the stats are unknown, so the rules below need real counts
+        if num_files <= 0 or num_folders <= 0:
+            return False
+
+        if self.settings["sus_divisible_by_25"] and num_files % 25 == 0 and num_folders % 25 == 0:
+            return True
+
+        return bool(self.settings["sus_more_folders_than_files"] and num_folders > num_files)
+
+    def is_bot_username(self, user):
+        """True if the username matches an enabled bot username pattern."""
+
+        # Ignore blank entries, since an empty prefix would match every user
+        prefixes = tuple(
+            prefix.strip() for prefix in self.settings["bot_username_prefixes"] if prefix and prefix.strip()
+        )
+
+        if prefixes and user.startswith(prefixes):
+            return True
+
+        return bool(self.settings["sus_username_u13"] and len(user) == 13 and user.startswith("u"))
+
     # Actions #
+
+    def send_lines(self, user, lines):
+        for line in lines:
+            try:
+                self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
+            except Exception as error:
+                self.log("Failed to send PM to %s: %s", (user, error))
 
     def send_pm(self, user):
         if not self.settings["message"]:
             return
 
+        lines = []
         for line in self.settings["message"].splitlines():
             for placeholder, option_key in self.PLACEHOLDERS.items():
                 line = line.replace(placeholder, str(self.settings[option_key]))
+            lines.append(line)
 
-            try:
-                self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
-            except Exception as error:
-                self.log("Failed to send PM to %s: %s", (user, error))
+        self.send_lines(user, lines)
 
     def punish(self, user, reason):
         actions = []
@@ -206,6 +397,7 @@ class Plugin(BasePlugin):
         self.known_leechers.discard(user)
 
         self.probed_users[user] = "okay"
+        self.pattern_flagged.pop(user, None)
 
         if is_buddy:
             self.log("Buddy %s is sharing %d files in %d folders. Not complaining.",
@@ -238,6 +430,45 @@ class Plugin(BasePlugin):
 
     # Detection #
 
+    def check_username(self, user):
+        """Punish users with bot usernames. Returns True if the user is a bot,
+        so the caller should stop processing them."""
+
+        if user in self.core.buddies.users or not self.is_bot_username(user):
+            return False
+
+        if self.probed_users.get(user) != "processed_leecher":
+            self.punish(user, "Bot username")
+
+        return True
+
+    def is_circumventing(self, user, num_files, num_folders):
+        """A user flagged as suspicious who changes their counts shortly afterwards
+        (e.g. +1 file) is trying to look legitimate to get unbanned."""
+
+        if not self.settings["ban_circumvention"]:
+            return False
+
+        if user in self.circumventing_users:
+            return True
+
+        flagged = self.pattern_flagged.get(user)
+
+        if not flagged:
+            return False
+
+        flagged_files, flagged_folders, flagged_at = flagged
+
+        if ((num_files, num_folders) != (flagged_files, flagged_folders)
+                and num_files > 0 and num_folders > 0
+                and time.monotonic() - flagged_at <= self.settings["circumvention_window"]):
+            self.circumventing_users.add(user)
+            self.log("Ban circumvention: %s changed from %d/%d to %d/%d files/folders. Keeping punishment.",
+                     (user, flagged_files, flagged_folders, num_files, num_folders))
+            return True
+
+        return False
+
     def check_user(self, user, num_files, num_folders, source="server"):
         num_files = num_files or 0
         num_folders = num_folders or 0
@@ -255,8 +486,16 @@ class Plugin(BasePlugin):
             self.accept(user, num_files, num_folders, is_buddy=True)
             return
 
-        if self.settings["enable_sus_detector"] and (num_files, num_folders) in self.get_sus_patterns():
+        # Checked before share stats, so auto-unban can't undo it if a bot shares enough
+        if self.check_username(user):
+            return
+
+        if self.is_circumventing(user, num_files, num_folders):
+            return
+
+        if self.is_sus_counts(num_files, num_folders):
             if state.startswith("requesting"):
+                self.pattern_flagged[user] = (num_files, num_folders, time.monotonic())
                 self.punish(user, "Suspicious share pattern (%d files / %d folders)" % (num_files, num_folders))
             return
 
@@ -291,6 +530,10 @@ class Plugin(BasePlugin):
 
         self.probed_users[user] = "requesting_stats"
 
+        # Username patterns don't need share stats, so check right away
+        if self.check_username(user):
+            return
+
         if user not in self.core.users.watched:
             # Transfer manager will request the stats from the server shortly
             return
@@ -305,3 +548,253 @@ class Plugin(BasePlugin):
             num_folders=stats.get("dirs", 0),
             source=stats.get("source", "server")
         )
+
+    # Minimum speed check #
+
+    @staticmethod
+    def _to_float(value):
+        try:
+            return float(str(value).strip().replace(",", "."))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def get_period_seconds(self):
+        unit = str(self.settings["speed_period_unit"]).strip().lower()
+        return self._to_float(self.settings["speed_period"]) * self.TIME_UNITS.get(unit, 1.0)
+
+    def get_min_speed_bytes(self):
+        unit = str(self.settings["speed_unit"]).strip().lower()
+        return self._to_float(self.settings["speed_min"]) * self.SPEED_UNITS.get(unit, 1024.0)
+
+    def get_threshold(self):
+        """Return (minimum number of downloads, minimum total size in bytes). 0 means unused."""
+        min_downloads = int(self._to_float(self.settings["speed_min_downloads"]))
+        unit = str(self.settings["speed_min_size_unit"]).strip().lower()
+        min_size = self._to_float(self.settings["speed_min_size"]) * self.SIZE_UNITS.get(unit, 1.0)
+        return min_downloads, min_size
+
+    def get_unban_delay(self):
+        """Seconds to wait before unbanning, or 0 if timed unbans are off/invalid."""
+        if not self.settings["speed_unban"]:
+            return 0.0
+
+        unit = str(self.settings["speed_unban_unit"]).strip().lower()
+        return max(0.0, self._to_float(self.settings["speed_unban_time"])) * self.TIME_UNITS.get(unit, 60.0)
+
+    @staticmethod
+    def format_duration(seconds):
+        if seconds >= 3600:
+            return "%.1f h" % (seconds / 3600)
+        return "%.1f min" % (seconds / 60)
+
+    @staticmethod
+    def format_speed(bytes_per_second):
+        if bytes_per_second >= 1024 * 1024:
+            return "%.2f MB/s" % (bytes_per_second / (1024 * 1024))
+        return "%.1f KB/s" % (bytes_per_second / 1024)
+
+    def iter_uploads(self):
+        return self.core.uploads.transfers.copy().values()
+
+    def get_active_uploads(self):
+        """Return {username: [transfer, ...]} for uploads currently transferring data."""
+        active = {}
+        for transfer in self.iter_uploads():
+            if str(transfer.status) == "Transferring":
+                active.setdefault(transfer.username, []).append(transfer)
+
+        return active
+
+    def get_pending_uploads(self):
+        """Return {username: (number of downloads, total size in bytes)} for uploads queued or running."""
+        pending = {}
+        for transfer in self.iter_uploads():
+            if str(transfer.status).strip().lower() not in self.PENDING_STATUSES:
+                continue
+
+            count, size = pending.get(transfer.username, (0, 0))
+            pending[transfer.username] = (count + 1, size + (transfer.size or 0))
+
+        return pending
+
+    def meets_threshold(self, count, size):
+        """True if the user's queued downloads reach the configured number or total size."""
+        min_downloads, min_size = self.get_threshold()
+
+        if min_downloads <= 0 and min_size <= 0:
+            return True  # No threshold configured, so nothing to gate on
+
+        return (min_downloads > 0 and count >= min_downloads) or (min_size > 0 and size >= min_size)
+
+    def speed_check_enabled(self):
+        """The speed check runs if it can ban, ignore or message users."""
+        return bool(
+            self.settings["speed_ban"]
+            or self.settings["speed_ignore"]
+            or (self.settings["speed_send_message"] and self.settings["speed_message"])
+        )
+
+    def already_penalized(self, user):
+        """True if every enabled speed action has already been applied to the user."""
+        ban = self.settings["speed_ban"]
+        ignore = self.settings["speed_ignore"]
+
+        if not ban and not ignore:
+            # Message-only mode: the only action is a single message per user
+            return user in self.messaged_users
+
+        return ((not ban or self.core.network_filter.is_user_banned(user))
+                and (not ignore or self.core.network_filter.is_user_ignored(user)))
+
+    def penalize_slow_user(self, user, average_speed):
+        network_filter = self.core.network_filter
+        actions = []
+        banned_by_us = False
+        ignored_by_us = False
+
+        if self.settings["speed_ban"]:
+            banned_by_us = not network_filter.is_user_banned(user)
+            network_filter.ban_user(user)
+            actions.append("banned")
+
+        if self.settings["speed_ignore"]:
+            ignored_by_us = not network_filter.is_user_ignored(user)
+            network_filter.ignore_user(user)
+            actions.append("ignored")
+
+        # Only undo what the speed check itself did, never a ban/ignore from elsewhere
+        delay = self.get_unban_delay()
+        if delay > 0 and (banned_by_us or ignored_by_us):
+            self.pending_unbans[user] = (time.monotonic() + delay, banned_by_us, ignored_by_us)
+            actions.append("unban in %s" % self.format_duration(delay))
+
+        message = self.settings["speed_message"]
+        if self.settings["speed_send_message"] and message:
+            self.send_lines(user, message.splitlines())
+            self.messaged_users[user] = 0.0
+            actions.append("messaged")
+
+        self.log("Too slow (%s): %s. Action: %s.",
+                 (self.format_speed(average_speed), user, ", ".join(actions) or "logged only"))
+
+    def process_unbans(self):
+        """Lift speed check bans/ignores once their time is up."""
+        if not self.pending_unbans or not self.settings["speed_unban"]:
+            return
+
+        now = time.monotonic()
+
+        for user, (unban_at, banned_by_us, ignored_by_us) in list(self.pending_unbans.items()):
+            if now < unban_at:
+                continue
+
+            del self.pending_unbans[user]
+            actions = []
+
+            if banned_by_us and self.core.network_filter.is_user_banned(user):
+                self.core.network_filter.unban_user(user)
+                actions.append("unbanned")
+
+            if ignored_by_us and self.core.network_filter.is_user_ignored(user):
+                self.core.network_filter.unignore_user(user)
+                actions.append("unignored")
+
+            if actions:
+                self.log("Speed check time is up: %s. Action: %s.", (user, ", ".join(actions)))
+
+    def check_speeds(self):
+        now = time.monotonic()
+        elapsed = min(now - (self.last_tick or now), 5.0)
+        self.last_tick = now
+
+        if not self.speed_check_enabled():
+            self.user_states.clear()
+            self.offsets.clear()
+            self.messaged_users.clear()
+            return
+
+        period = self.get_period_seconds()
+        min_speed = self.get_min_speed_bytes()
+
+        if period <= 0 or min_speed <= 0:
+            if not self.warned_invalid:
+                self.log("Speed check inactive: period and minimum speed must be numbers greater than 0")
+                self.warned_invalid = True
+            return
+
+        self.warned_invalid = False
+        active = self.get_active_uploads()
+        pending = self.get_pending_uploads() if self.settings["speed_require_threshold"] else None
+
+        # Count bytes moved since the last sample
+        seen = set()
+        user_bytes = {}
+
+        for user, transfers in active.items():
+            for transfer in transfers:
+                key = id(transfer)
+                seen.add(key)
+
+                offset = transfer.current_byte_offset
+                if offset is None:
+                    delta = (transfer.speed or 0) * elapsed
+                else:
+                    previous = self.offsets.get(key)
+                    delta = max(0, offset - previous) if previous is not None else 0
+                    self.offsets[key] = offset
+
+                user_bytes[user] = user_bytes.get(user, 0) + delta
+
+        for key in list(self.offsets):
+            if key not in seen:
+                del self.offsets[key]
+
+        # Users with no active uploads: pause their counter, forget it after a long idle
+        for user in list(self.user_states):
+            if user not in active:
+                state = self.user_states[user]
+                state["idle"] += elapsed
+                if state["idle"] >= self.IDLE_RESET:
+                    del self.user_states[user]
+
+        for user in list(self.messaged_users):
+            if user in active:
+                self.messaged_users[user] = 0.0
+                continue
+
+            self.messaged_users[user] += elapsed
+            if self.messaged_users[user] >= self.IDLE_RESET:
+                del self.messaged_users[user]
+
+        for user in active:
+            if self.settings["speed_exempt_buddies"] and user in self.core.buddies.users:
+                self.user_states.pop(user, None)
+                continue
+
+            if self.already_penalized(user):
+                self.user_states.pop(user, None)
+                continue
+
+            # Only measure users who have queued enough downloads (by number or total size)
+            if pending is not None and not self.meets_threshold(*pending.get(user, (0, 0))):
+                self.user_states.pop(user, None)
+                continue
+
+            state = self.user_states.setdefault(user, {"bytes": 0.0, "active_time": 0.0, "idle": 0.0})
+
+            state["idle"] = 0.0
+            state["bytes"] += user_bytes.get(user, 0)
+            state["active_time"] += elapsed
+
+            if state["active_time"] < period:
+                continue
+
+            average_speed = state["bytes"] / state["active_time"]
+
+            if average_speed >= min_speed:
+                # Fast enough: start a fresh window
+                state.update(bytes=0.0, active_time=0.0)
+                continue
+
+            del self.user_states[user]
+            self.penalize_slow_user(user, average_speed)
