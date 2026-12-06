@@ -31,13 +31,6 @@ class Plugin(BasePlugin):
         "%folders%": "num_folders",
     }
 
-    SUS_PATTERN_SETTINGS = {
-        "sus_pattern_500_25": (500, 25),
-        "sus_pattern_1000_50": (1000, 50),
-        "sus_pattern_1500_75": (1500, 75),
-        "sus_pattern_2000_100": (2000, 100),
-    }
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -51,10 +44,8 @@ class Plugin(BasePlugin):
             "ignore_leechers": True,
             "ban_block_ip": False,
             "enable_sus_detector": True,
-            "sus_pattern_500_25": False,
             "sus_pattern_1000_50": True,
-            "sus_pattern_1500_75": False,
-            "sus_pattern_2000_100": False,
+            "sus_custom_patterns": [],
             "auto_unban": True,
             "detected_leechers": []
         }
@@ -75,11 +66,6 @@ class Plugin(BasePlugin):
             "ban_leechers": {"description": "Ban leechers", "type": "bool"},
             "ignore_leechers": {"description": "Ignore leechers", "type": "bool"},
             "ban_block_ip": {"description": "Block leecher IP", "type": "bool"},
-            "enable_sus_detector": {"description": "Detect suspicious sharing patterns", "type": "bool"},
-            "sus_pattern_500_25": {"description": "500 files / 25 folders", "type": "bool"},
-            "sus_pattern_1000_50": {"description": "1000 files / 50 folders", "type": "bool"},
-            "sus_pattern_1500_75": {"description": "1500 files / 75 folders", "type": "bool"},
-            "sus_pattern_2000_100": {"description": "2000 files / 100 folders", "type": "bool"},
             "auto_unban": {
                 "description": "Automatically unban/unignore detected leechers when they start sharing enough",
                 "type": "bool"
@@ -87,11 +73,17 @@ class Plugin(BasePlugin):
             "detected_leechers": {
                 "description": "Detected leechers",
                 "type": "list string"
+            },
+            "enable_sus_detector": {"description": "Detect suspicious sharing patterns", "type": "bool"},
+            "sus_pattern_1000_50": {"description": "1000 files / 50 folders", "type": "bool"},
+            "sus_custom_patterns": {
+                "description": "Custom suspicious patterns, one per entry as files/folders (e.g. 1500/75)",
+                "type": "list string"
             }
         }
 
         self.probed_users = {}
-        self.sus_patterns = set()
+        self.invalid_patterns_logged = set()
 
         # Last known contents of the detected leechers list, used to spot
         # users removed by hand in the plugin settings
@@ -108,13 +100,10 @@ class Plugin(BasePlugin):
         # Drop duplicates left over from older versions
         self.settings["detected_leechers"] = list(dict.fromkeys(self.settings["detected_leechers"]))
 
-        self.sus_patterns = {
-            pattern for key, pattern in self.SUS_PATTERN_SETTINGS.items() if self.settings[key]
-        }
-
         self.log(
             "Requiring %d files in %d folders. Suspicious patterns: %s",
-            (self.settings["num_files"], self.settings["num_folders"], sorted(self.sus_patterns) or "none")
+            (self.settings["num_files"], self.settings["num_folders"],
+             ", ".join("%d/%d" % pattern for pattern in sorted(self.get_sus_patterns())) or "none")
         )
 
         # Nicotine+ doesn't notify plugins when their settings are saved,
@@ -137,6 +126,31 @@ class Plugin(BasePlugin):
             self.probed_users[user] = "okay"
             self.log("%s was removed from the detected leechers list.", user)
             self.undo_punishment(user, "Removed from detected leechers list")
+
+    def get_sus_patterns(self):
+        """Built on every check, so changes in the plugin settings apply
+        straight away without reloading the plugin."""
+
+        patterns = set()
+
+        if self.settings["sus_pattern_1000_50"]:
+            patterns.add((1000, 50))
+
+        for entry in self.settings["sus_custom_patterns"]:
+            try:
+                num_files, num_folders = (int(value) for value in entry.replace(" ", "").split("/"))
+                if num_files < 0 or num_folders < 0:
+                    raise ValueError
+            except ValueError:
+                if entry not in self.invalid_patterns_logged:
+                    self.invalid_patterns_logged.add(entry)
+                    self.log("Ignoring invalid suspicious pattern '%s', expected files/folders (e.g. 1500/75).",
+                             entry)
+                continue
+
+            patterns.add((num_files, num_folders))
+
+        return patterns
 
     # Actions #
 
@@ -241,7 +255,7 @@ class Plugin(BasePlugin):
             self.accept(user, num_files, num_folders, is_buddy=True)
             return
 
-        if self.settings["enable_sus_detector"] and (num_files, num_folders) in self.sus_patterns:
+        if self.settings["enable_sus_detector"] and (num_files, num_folders) in self.get_sus_patterns():
             if state.startswith("requesting"):
                 self.punish(user, "Suspicious share pattern (%d files / %d folders)" % (num_files, num_folders))
             return

@@ -1,5 +1,5 @@
-Version = "2025-11-24"
+Version = "2026-12-06"
 Authors = ['BlavkEntropy1']
 Name = "Anti-Leecher for Nicotine"
-Description = "Say goodbye to the Scummy Leechers... Now with Suspicious Detector"
+Description = "Say goodbye to the Leechers"
 Prefix = "MLD"
