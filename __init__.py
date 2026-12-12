@@ -22,11 +22,102 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import os
+import re
+import shutil
+import sqlite3
 import sys
 import time
 
+from pynicotine.config import config
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
+
+
+class BanDatabase:
+    """Remembers who was caught, why, how often and until when. Lives in the plugin
+    folder, so keep anti_leecher.db when replacing the folder with a new version.
+
+    A user can have two records: "leecher" (share checks and bots) and "slow" (speed check)."""
+
+    SCHEMA = """
+        CREATE TABLE IF NOT EXISTS bans (
+            user TEXT NOT NULL,
+            category TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            offences INTEGER NOT NULL DEFAULT 0,
+            expires_at REAL,
+            banned INTEGER NOT NULL DEFAULT 1,
+            ignored INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (user, category)
+        );
+        CREATE TABLE IF NOT EXISTS events (
+            time REAL NOT NULL,
+            user TEXT NOT NULL,
+            category TEXT NOT NULL,
+            event TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS events_by_type ON events (event, category, time);
+        PRAGMA user_version = 1;
+    """
+
+    def __init__(self, path):
+        self.connection = sqlite3.connect(path, isolation_level=None, timeout=2)
+
+        try:
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA journal_mode = WAL")
+            self.connection.execute("PRAGMA synchronous = NORMAL")
+            self.connection.executescript(self.SCHEMA)
+        except sqlite3.Error:
+            self.connection.close()
+            raise
+
+    def close(self):
+        self.connection.close()
+
+    def get(self, user, category):
+        return self.connection.execute(
+            "SELECT * FROM bans WHERE user = ? AND category = ?", (user, category)).fetchone()
+
+    def is_active(self, user, category):
+        record = self.get(user, category)
+        return record is not None and bool(record["active"])
+
+    def get_active(self, category=None):
+        """Active records, soonest unban first and permanent bans last."""
+        return self.connection.execute(
+            "SELECT * FROM bans WHERE active AND (? IS NULL OR category = ?) "
+            "ORDER BY expires_at IS NULL, expires_at, user", (category, category)).fetchall()
+
+    def get_expired(self, category, now):
+        return self.connection.execute(
+            "SELECT * FROM bans WHERE active AND category = ? AND expires_at <= ?", (category, now)).fetchall()
+
+    def save(self, user, category, reason, offences, expires_at, banned=True, ignored=True):
+        self.connection.execute(
+            "INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            (user, category, reason, offences, expires_at, bool(banned), bool(ignored)))
+
+    def deactivate(self, user, category):
+        self.connection.execute(
+            "UPDATE bans SET active = 0 WHERE user = ? AND category = ?", (user, category))
+
+    def reset_offences(self, user, category):
+        self.connection.execute(
+            "UPDATE bans SET offences = 0 WHERE user = ? AND category = ?", (user, category))
+
+    def add_event(self, user, category, event, reason="", when=None):
+        self.connection.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+            (time.time() if when is None else when, user, category, event, reason))
+
+    def count_users(self, event, category, since=0):
+        return self.connection.execute(
+            "SELECT COUNT(DISTINCT user) FROM events WHERE event = ? AND category = ? AND time >= ?",
+            (event, category, since)).fetchone()[0]
 
 
 class Plugin(BasePlugin):
@@ -47,11 +138,21 @@ class Plugin(BasePlugin):
     # Upload statuses that count as "queued by the user" for the speed check threshold
     PENDING_STATUSES = ("queued", "getting status", "transferring")
 
+    # Size of the settings dialog. Nicotine+ shrinks it if the preferences window is smaller.
+    SETTINGS_WIDTH = 900
+    SETTINGS_HEIGHT = 640
+    MAX_LISTED_BANS = 300        # rows on the detected users page
+
+    DATABASE_NAME = "anti_leecher.db"
+    DURATION_UNITS = {"m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+
     # Side menu of the settings dialog. Options missing here end up under "Other".
     SETTINGS_PAGES = (
         ("Leechers", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
                       "auto_unban")),
-        ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit")),
+        ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
+                       "leech_repeat_lengths")),
+        ("Never ban", ("never_ban", "never_ban_removed")),
         ("Message", ("send_message_to_leechers", "open_private_chat", "message")),
         ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
                                "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
@@ -92,7 +193,11 @@ class Plugin(BasePlugin):
             "leech_unban": False,
             "leech_unban_time": "6",
             "leech_unban_unit": "Hours",
-            "leech_ban_expiry": [],  # internal, "<unix time> <username>" entries, kept between restarts
+            "leech_ban_expiry": [],  # only read once, to move old timers to the database
+            "leech_escalate": False,
+            "leech_repeat_lengths": "24h, 7d, permanent",
+            "never_ban": [],
+            "never_ban_removed": False,
 
             # Minimum speed check
             "speed_ban": False,
@@ -142,6 +247,22 @@ class Plugin(BasePlugin):
                 "description": "Time unit:",
                 "type": "dropdown",
                 "options": ("Minutes", "Hours")
+            },
+            "leech_escalate": {
+                "description": "Longer bans for repeat offenders (starts over once they share enough)",
+                "type": "bool"
+            },
+            "leech_repeat_lengths": {
+                "description": "2nd, 3rd, 4th… ban (m, h, d, w or permanent):",
+                "type": "string"
+            },
+            "never_ban": {
+                "description": "Never ban these users",
+                "type": "list string"
+            },
+            "never_ban_removed": {
+                "description": "Add users to this list when you remove them from the detected leechers list",
+                "type": "bool"
             },
             "detected_leechers": {
                 "description": "Detected leechers",
@@ -214,7 +335,7 @@ class Plugin(BasePlugin):
                 "options": ("MB", "GB")
             },
             "speed_unban": {
-                "description": "Unban after set amount of time (speed bans only, Nicotine+ must stay open)",
+                "description": "Unban after set amount of time (speed bans only)",
                 "type": "bool"
             },
             "speed_unban_time": {"description": "Amount of time:", "type": "string"},
@@ -235,6 +356,8 @@ class Plugin(BasePlugin):
 
         self.probed_users = {}
         self.invalid_patterns_logged = set()
+        self.invalid_lengths_logged = set()
+        self.database = None
 
         # Ban circumvention
         self.pattern_flagged = {}         # user -> (files, folders, time) when flagged as suspicious
@@ -247,7 +370,6 @@ class Plugin(BasePlugin):
 
         # Minimum speed check state
         self.user_states = {}      # user -> measurement window state
-        self.pending_unbans = {}   # user -> (unban time, banned by speed check, ignored by speed check)
         self.messaged_users = {}   # user -> seconds idle, for users already messaged by a message-only speed check
         self.offsets = {}          # id(transfer) -> last seen byte offset
         self.last_tick = None
@@ -256,7 +378,11 @@ class Plugin(BasePlugin):
         # Settings dialog class and its original method, while the side menu is installed
         self.patched_dialog = None
         self.original_add_options = None
+        self.original_on_ok = None
         self.menu_failed = False
+        self.opened_leechers = []  # detected leechers list when the settings dialog was opened
+        self.resized_dialog = None  # (dialog, original width, original height)
+        self.timer_view = None     # [list box, summary label, row keys, time labels] on the detected users page
 
     def loaded_notification(self):
         # Nicotine+ names plugins after their folder. A leading space makes the
@@ -285,6 +411,7 @@ class Plugin(BasePlugin):
 
         # Nicotine+ doesn't notify plugins when their settings are saved,
         # so check the detected leechers list for removals periodically
+        self.open_database()
         self.known_leechers = set(self.settings["detected_leechers"])
         self.last_tick = time.monotonic()
         self.timer_id = events.schedule(delay=self.CHECK_INTERVAL, callback=self.tick, repeat=True)
@@ -297,8 +424,120 @@ class Plugin(BasePlugin):
         self.remove_settings_menu()
         self.user_states.clear()
         self.offsets.clear()
-        self.pending_unbans.clear()
         self.messaged_users.clear()
+
+        if self.database is not None:
+            self.database.close()
+            self.database = None
+
+    # Database #
+
+    def get_database_path(self):
+        """Path in the plugin folder. Moves the database there from the Nicotine+ data
+        folder, where the first version kept it."""
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.DATABASE_NAME)
+        old_path = os.path.join(config.data_folder_path, self.DATABASE_NAME)
+
+        if os.path.exists(path) or not os.path.exists(old_path):
+            return path
+
+        try:
+            # Write recent changes to the main file first, so a single file can be moved
+            connection = sqlite3.connect(old_path, isolation_level=None, timeout=2)
+
+            try:
+                mode = connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
+            finally:
+                connection.close()
+
+            if mode != "delete":
+                raise OSError("database is in use")
+
+            shutil.move(old_path, path)
+        except (sqlite3.Error, OSError) as error:
+            self.log("Couldn't move the database to the plugin folder, using %s: %s", (old_path, error))
+            return old_path
+
+        self.log("Moved the database to %s", path)
+        return path
+
+    def open_database(self):
+        path = self.get_database_path()
+
+        try:
+            self.database = BanDatabase(path)
+        except (sqlite3.Error, OSError) as error:
+            # Old timers stay in the settings, so nothing is lost if this is fixed later
+            self.log("WARNING: can't open %s (%s). Ban timers and statistics will be lost when the plugin "
+                     "is stopped.", (path, error))
+            self.database = BanDatabase(":memory:")
+            self.import_detected_leechers()
+            return
+
+        self.import_detected_leechers()
+        self.settings["leech_ban_expiry"] = []
+
+    def import_detected_leechers(self):
+        """Create records for users detected by older versions, and repair differences
+        left by a crash, since Nicotine+ saves its own settings less often."""
+
+        network_filter = self.core.network_filter
+        detected = set(self.settings["detected_leechers"])
+        old_timers = {}
+
+        for entry in self.settings["leech_ban_expiry"]:
+            expires_at, _, user = entry.partition(" ")
+            old_timers[user] = self._to_float(expires_at)
+
+        for user in detected | set(old_timers):
+            record = self.database.get(user, "leecher")
+
+            if record is None:
+                self.database.save(user, "leecher", "Caught before reasons were saved", 1, old_timers.get(user))
+                self.database.add_event(user, "leecher", "caught", when=0)
+
+            elif not record["active"]:
+                # Keeps the old unban time, so an already expired ban is lifted straight away
+                self.database.save(user, "leecher", record["reason"], record["offences"], record["expires_at"])
+
+        for record in self.database.get_active("leecher"):
+            user = record["user"]
+
+            if user not in detected and not (
+                    network_filter.is_user_banned(user) or network_filter.is_user_ignored(user)):
+                self.database.deactivate(user, "leecher")
+
+    def is_never_ban(self, user):
+        return any(user == entry.strip() for entry in self.settings["never_ban"])
+
+    def process_never_ban(self):
+        """Lift existing bans of users who were added to the never ban list."""
+
+        for entry in list(self.settings["never_ban"]):
+            user = entry.strip()
+
+            if self.database.is_active(user, "leecher"):
+                self.known_leechers.discard(user)
+
+                if user in self.settings["detected_leechers"]:
+                    self.settings["detected_leechers"].remove(user)
+
+                self.forgive(user)
+                self.undo_punishment(user, "On the never ban list")
+
+            record = self.database.get(user, "slow")
+
+            if record is not None and record["active"]:
+                self.undo_slow_punishment(record, "On the never ban list")
+
+            self.probed_users.pop(user, None)
+
+    def forgive(self, user):
+        """Start counting from the first ban again."""
+        self.database.reset_offences(user, "leecher")
+        self.pattern_flagged.pop(user, None)
+        self.circumventing_users.discard(user)
 
     # Settings side menu #
 
@@ -318,8 +557,9 @@ class Plugin(BasePlugin):
             return
 
         original = getattr(dialog_class, "_add_options", None)
+        original_on_ok = getattr(dialog_class, "on_ok", None)
 
-        if original is None:
+        if original is None or original_on_ok is None:
             self.menu_failed = True
             self.log("Settings side menu isn't supported by this Nicotine+ version, using the normal list.")
             return
@@ -329,25 +569,296 @@ class Plugin(BasePlugin):
         def add_options(dialog, *args, **kwargs):
             original(dialog, *args, **kwargs)
 
+            # All plugins share one dialog, so start from its normal size
+            plugin.restore_dialog_size()
+
             # Leave the dialogs of other plugins alone
             if dialog.plugin_id != plugin.internal_name:
                 return
 
+            plugin.opened_leechers = list(plugin.settings["detected_leechers"])
+            plugin.timer_view = None
+
             try:
                 plugin.build_settings_menu(dialog)
+                plugin.enlarge_dialog(dialog)
             except Exception as error:
+                plugin.timer_view = None
                 plugin.log("Couldn't build the settings side menu, using the normal list: %s", error)
                 original(dialog, *args, **kwargs)
 
+        def on_ok(dialog, *args, **kwargs):
+            if dialog.plugin_id != plugin.internal_name:
+                original_on_ok(dialog, *args, **kwargs)
+                return
+
+            live = list(plugin.settings["detected_leechers"])
+            original_on_ok(dialog, *args, **kwargs)
+            plugin.merge_detected_leechers(live)
+
         dialog_class._add_options = add_options
+        dialog_class.on_ok = on_ok
         self.patched_dialog = dialog_class
         self.original_add_options = original
+        self.original_on_ok = original_on_ok
 
     def remove_settings_menu(self):
         if self.patched_dialog is not None:
             self.patched_dialog._add_options = self.original_add_options
+            self.patched_dialog.on_ok = self.original_on_ok
             self.patched_dialog = None
             self.original_add_options = None
+            self.original_on_ok = None
+
+        self.restore_dialog_size()
+        self.timer_view = None
+
+    def enlarge_dialog(self, dialog):
+        self.resized_dialog = (dialog, dialog.default_width, dialog.default_height)
+        dialog.default_width = self.SETTINGS_WIDTH
+        dialog.default_height = self.SETTINGS_HEIGHT
+
+    def restore_dialog_size(self):
+        if self.resized_dialog is not None:
+            dialog, dialog.default_width, dialog.default_height = self.resized_dialog
+            self.resized_dialog = None
+
+    def merge_detected_leechers(self, live):
+        """The dialog saves the list as it was when opened. Apply only the user's own
+        edits, so users detected or unbanned in the meantime aren't reverted."""
+
+        opened = set(self.opened_leechers)
+        saved = self.settings["detected_leechers"]
+        removed = opened - set(saved)
+        added = [user for user in saved if user not in opened]
+
+        self.settings["detected_leechers"] = list(dict.fromkeys(
+            [user for user in live if user not in removed] + added
+        ))
+
+    @staticmethod
+    def ordinal(number):
+        suffix = "th" if 10 <= number % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+        return "%d%s" % (number, suffix)
+
+    def format_ban_status(self, record):
+        network_filter = self.core.network_filter
+        user = record["user"]
+        expires_at = record["expires_at"]
+
+        if not (network_filter.is_user_banned(user) or network_filter.is_user_ignored(user)
+                or network_filter.is_user_ip_banned(user)):
+            return "Not banned"
+
+        if expires_at is None:
+            return "Stays banned"
+
+        if not self.settings["leech_unban" if record["category"] == "leecher" else "speed_unban"]:
+            return "Paused (ban timer is off)"
+
+        now = time.time()
+        minutes, seconds = divmod(max(0, int(expires_at - now)), 60)
+        hours, minutes = divmod(minutes, 60)
+        days, hours = divmod(hours, 24)
+
+        if days:
+            left = "%dd %dh" % (days, hours)
+        elif hours:
+            left = "%dh %02dm" % (hours, minutes)
+        elif minutes:
+            left = "%dm %02ds" % (minutes, seconds)
+        else:
+            left = "%ds" % seconds
+
+        local = time.localtime(expires_at)
+        same_day = local[:3] == time.localtime(now)[:3]
+
+        return "Unban at %s (%s left)" % (time.strftime("%H:%M" if same_day else "%a %d %b %H:%M", local), left)
+
+    def format_statistics(self):
+        now = time.localtime()
+        midnight = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 0, 0, 0, 0, 0, -1))
+        count = self.database.count_users
+
+        text = "Leechers caught: %d today, %d total. Started sharing afterwards: %d." % (
+            count("caught", "leecher", midnight), count("caught", "leecher"), count("reformed", "leecher"))
+
+        slow = count("caught", "slow")
+        if slow:
+            text += " Slow users: %d today, %d total." % (count("caught", "slow", midnight), slow)
+
+        return text
+
+    def unban_users(self, users, dialog=None, add_to_never_ban=False):
+        """Lift every ban/ignore this plugin made for these users. Like removing them from
+        the detected leechers list, they are left alone for the rest of the session."""
+
+        for user in users:
+            # Removed by the plugin itself, not by hand
+            self.known_leechers.discard(user)
+
+            if user in self.settings["detected_leechers"]:
+                self.settings["detected_leechers"].remove(user)
+
+            self.probed_users[user] = "okay"
+            self.forgive(user)
+
+            if self.database.is_active(user, "leecher"):
+                self.undo_punishment(user, "Unbanned by hand")
+
+            record = self.database.get(user, "slow")
+
+            if record is not None and record["active"]:
+                self.undo_slow_punishment(record, "Unbanned by hand")
+
+            if add_to_never_ban and not self.is_never_ban(user):
+                self.settings["never_ban"].append(user)
+
+                if dialog is not None:
+                    # Applying the dialog saves the rows it shows
+                    treeview = dialog.option_widgets["never_ban"]
+                    treeview.row_id += 1
+                    treeview.add_row([user, treeview.row_id])
+
+        if dialog is not None:
+            treeview = dialog.option_widgets["detected_leechers"]
+            users = set(users)
+
+            for iterator in list(treeview.iterators.values()):
+                if treeview.get_row_value(iterator, "description") in users:
+                    treeview.remove_row(iterator)
+
+        self.refresh_timer_view(force=True)
+
+    def get_selected_bans(self):
+        list_box, _summary, keys, _labels = self.timer_view
+        return list(dict.fromkeys(keys[row.get_index()][0] for row in list_box.get_selected_rows()))
+
+    def on_unban_selected(self, _button, dialog):
+        self.unban_users(self.get_selected_bans(), dialog, self.settings["never_ban_removed"])
+
+    def on_unban_all(self, _button, dialog):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        users = {record["user"] for record in self.database.get_active()}
+        users.update(self.settings["detected_leechers"])
+
+        if not users:
+            return
+
+        OptionDialog(
+            parent=dialog,
+            title="Unban All",
+            message="Unban all %d users banned by this plugin, and clear the detected leechers list?" % len(users),
+            destructive_response_id="ok",
+            callback=self.on_unban_all_response,
+            callback_data=(sorted(users), dialog)
+        ).present()
+
+    def on_unban_all_response(self, _dialog, _response_id, data):
+        # The plugin may have been turned off while the question was open
+        if self.database is not None:
+            self.unban_users(*data)
+
+    def build_timer_view(self, dialog, page, add):
+        from gi.repository import Gtk
+
+        # Allow removing several users at once from the normal list as well
+        dialog.option_widgets["detected_leechers"].widget.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+
+        summary = Gtk.Label(xalign=0, wrap=True, visible=True)
+        list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, visible=True)
+        scrolled_window = Gtk.ScrolledWindow(
+            child=list_box, hexpand=True, vexpand=True, min_content_height=125,
+            hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True
+        )
+
+        scrolled_window.get_style_context().add_class("border-bottom")
+
+        buttons = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6, visible=True)
+        unban_selected = Gtk.Button(label="Unban Selected", sensitive=False, visible=True)
+        unban_selected.connect("clicked", self.on_unban_selected, dialog)
+        unban_all = Gtk.Button(label="Unban All…", visible=True)
+        unban_all.connect("clicked", self.on_unban_all, dialog)
+
+        for button in (unban_selected, unban_all):
+            button.get_style_context().add_class("flat")
+            add(buttons, button)
+
+        list_box.connect(
+            "selected-rows-changed", lambda box: unban_selected.set_sensitive(bool(box.get_selected_rows())))
+
+        frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
+        add(frame_box, scrolled_window)
+        add(frame_box, buttons)
+        add(page, summary)
+        add(page, Gtk.Frame(child=frame_box, visible=True))
+
+        self.timer_view = [list_box, summary, None, []]
+        self.refresh_timer_view(force=True)
+
+    def refresh_timer_view(self, force=False):
+        """Update the countdowns while the detected users page is on screen."""
+
+        if self.timer_view is None:
+            return
+
+        list_box, summary, old_keys, labels = self.timer_view
+
+        if not force and not list_box.get_mapped():
+            return
+
+        from gi.repository import Gtk, Pango
+
+        records = self.database.get_active()
+        timed = sum(record["expires_at"] is not None for record in records)
+        summary_text = "%s\nListed now: %d with a timer, %d without." % (
+            self.format_statistics(), timed, len(records) - timed)
+
+        if len(records) > self.MAX_LISTED_BANS:
+            summary_text += " Showing the first %d." % self.MAX_LISTED_BANS
+            records = records[:self.MAX_LISTED_BANS]
+
+        summary.set_label(summary_text)
+        keys = [(record["user"], record["category"], record["reason"], record["offences"]) for record in records]
+
+        # Only rebuild the rows when something other than the time changed
+        if keys != old_keys:
+            selected = set(self.get_selected_bans()) if old_keys else ()
+
+            for row in list(list_box):
+                list_box.remove(row)
+
+            labels.clear()
+
+            for user, _category, reason, offences in keys:
+                row = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10,
+                              visible=True)
+                details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, visible=True)
+                name = Gtk.Label(label=user, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True)
+
+                if offences > 1:
+                    reason = "%s ban · %s" % (self.ordinal(offences), reason)
+
+                reason_label = Gtk.Label(label=reason, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True)
+                reason_label.get_style_context().add_class("dim-label")
+                status = Gtk.Label(xalign=1, visible=True)
+                labels.append(status)
+
+                for box, widget in ((details, name), (details, reason_label), (row, details), (row, status)):
+                    (box.append if hasattr(box, "append") else box.add)(widget)
+
+                list_box.insert(row, -1)
+
+            self.timer_view[2] = keys
+
+            # Keep the selection when someone is added or unbanned meanwhile
+            for index, key in enumerate(keys):
+                if key[0] in selected:
+                    list_box.select_row(list_box.get_row_at_index(index))
+
+        for record, label in zip(records, labels):
+            label.set_label(self.format_ban_status(record))
 
     def build_settings_menu(self, dialog):
         from gi.repository import Gtk
@@ -382,6 +893,9 @@ class Plugin(BasePlugin):
 
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
 
+            if "detected_leechers" in page_names:
+                self.build_timer_view(dialog, page, add)
+
             for row in page_rows:
                 add(page, row)
 
@@ -395,7 +909,9 @@ class Plugin(BasePlugin):
         try:
             self.install_settings_menu()
             self.sync_detected_leechers()
+            self.process_never_ban()
             self.process_leech_unbans()
+            self.refresh_timer_view()
             self.process_unbans()
             self.check_speeds()
         except Exception as error:
@@ -403,14 +919,22 @@ class Plugin(BasePlugin):
 
     def sync_detected_leechers(self):
         current = set(self.settings["detected_leechers"])
+
+        for user in current - self.known_leechers:
+            if not self.database.is_active(user, "leecher"):
+                self.database.save(user, "leecher", "Added by hand", 0, None)
+
         removed = self.known_leechers - current
         self.known_leechers = current
 
         for user in removed:
             # Don't punish the user again this session
             self.probed_users[user] = "okay"
-            self.pattern_flagged.pop(user, None)
-            self.circumventing_users.discard(user)
+            self.forgive(user)
+
+            if self.settings["never_ban_removed"] and not self.is_never_ban(user):
+                self.settings["never_ban"].append(user)
+
             self.log("%s was removed from the detected leechers list.", user)
             self.undo_punishment(user, "Removed from detected leechers list")
 
@@ -491,31 +1015,54 @@ class Plugin(BasePlugin):
 
         self.send_lines(user, lines)
 
-    def get_leech_ban_seconds(self):
-        """Length of a leecher ban, or 0 if timed bans are off/invalid."""
+    def get_repeat_lengths(self):
+        """Ban lengths in seconds for the 2nd, 3rd… ban. None means permanent."""
+
+        lengths = []
+
+        for entry in self.settings["leech_repeat_lengths"].lower().split(","):
+            entry = entry.strip()
+
+            if not entry:
+                continue
+
+            if entry in ("permanent", "forever"):
+                lengths.append(None)
+                continue
+
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhdw])", entry)
+
+            if match and float(match[1]) > 0:
+                lengths.append(float(match[1]) * self.DURATION_UNITS[match[2]])
+            elif entry not in self.invalid_lengths_logged:
+                self.invalid_lengths_logged.add(entry)
+                self.log("Ignoring invalid ban length '%s', expected for example 30m, 24h, 7d, 2w or permanent.",
+                         entry)
+
+        return lengths
+
+    def get_leech_ban_seconds(self, offences):
+        """Length of a user's nth leecher ban. None means permanent."""
         if not self.settings["leech_unban"]:
-            return 0.0
+            return None
+
+        if self.settings["leech_escalate"] and offences > 1:
+            lengths = self.get_repeat_lengths()
+
+            if lengths:
+                return lengths[min(offences - 2, len(lengths) - 1)]
 
         unit = str(self.settings["leech_unban_unit"]).strip().lower()
-        return max(0.0, self._to_float(self.settings["leech_unban_time"])) * self.TIME_UNITS.get(unit, 3600.0)
-
-    def clear_leech_timer(self, user):
-        self.settings["leech_ban_expiry"] = [
-            entry for entry in self.settings["leech_ban_expiry"] if entry.partition(" ")[2] != user
-        ]
+        seconds = self._to_float(self.settings["leech_unban_time"]) * self.TIME_UNITS.get(unit, 3600.0)
+        return seconds if seconds > 0 else None
 
     def process_leech_unbans(self):
         """Lift timed leecher bans. The user is checked again on their next request."""
         if not self.settings["leech_unban"]:
             return
 
-        now = time.time()
-
-        for entry in list(self.settings["leech_ban_expiry"]):
-            expires_at, _, user = entry.partition(" ")
-
-            if now < self._to_float(expires_at):
-                continue
+        for record in self.database.get_expired("leecher", time.time()):
+            user = record["user"]
 
             # Removed by the plugin itself, not by hand
             self.known_leechers.discard(user)
@@ -526,7 +1073,7 @@ class Plugin(BasePlugin):
             self.probed_users.pop(user, None)
             self.undo_punishment(user, "Leecher ban time is up")
 
-    def punish(self, user, reason, timed=False):
+    def punish(self, user, reason, details, timed=False):
         actions = []
 
         if self.settings["ban_leechers"]:
@@ -553,12 +1100,19 @@ class Plugin(BasePlugin):
 
         self.known_leechers.add(user)
 
-        ban_seconds = self.get_leech_ban_seconds() if timed else 0.0
-        self.clear_leech_timer(user)
+        record = self.database.get(user, "leecher")
+        offences = (record["offences"] if record is not None else 0) + 1
+        ban_seconds = self.get_leech_ban_seconds(offences) if timed else None
+        expires_at = None if ban_seconds is None else time.time() + ban_seconds
 
-        if ban_seconds > 0:
-            self.settings["leech_ban_expiry"].append("%d %s" % (time.time() + ban_seconds, user))
-            actions.append("expires in %g minutes" % (ban_seconds / 60))
+        self.database.save(user, "leecher", details, offences, expires_at)
+        self.database.add_event(user, "leecher", "caught", details)
+
+        if offences > 1:
+            actions.append("%s ban" % self.ordinal(offences))
+
+        if ban_seconds is not None:
+            actions.append("expires in %s" % self.format_duration(ban_seconds))
 
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
 
@@ -580,15 +1134,30 @@ class Plugin(BasePlugin):
         else:
             self.log("User %s meets requirements (%d files, %d folders).", (user, num_files, num_folders))
 
+        record = self.database.get(user, "leecher")
+
+        if record is not None and record["offences"] > 0:
+            self.database.reset_offences(user, "leecher")
+
+            if not is_buddy:
+                self.database.add_event(user, "leecher", "reformed")
+
         # Only undo bans this plugin made, never manual ones
         if was_detected and self.settings["auto_unban"]:
             self.undo_punishment(user, "Now meets requirements")
 
     def undo_punishment(self, user, reason):
-        self.clear_leech_timer(user)
+        self.database.deactivate(user, "leecher")
 
         network_filter = self.core.network_filter
         actions = []
+
+        slow = self.database.get(user, "slow")
+
+        if slow is not None and slow["active"]:
+            # Still serving a speed check ban, so let that one lift everything later
+            self.database.save(user, "slow", slow["reason"], slow["offences"], slow["expires_at"])
+            return
 
         if network_filter.is_user_banned(user):
             network_filter.unban_user(user)
@@ -611,11 +1180,11 @@ class Plugin(BasePlugin):
         """Punish users with bot usernames. Returns True if the user is a bot,
         so the caller should stop processing them."""
 
-        if user in self.core.buddies.users or not self.is_bot_username(user):
+        if user in self.core.buddies.users or self.is_never_ban(user) or not self.is_bot_username(user):
             return False
 
         if self.probed_users.get(user) != "processed_leecher":
-            self.punish(user, "Bot username")
+            self.punish(user, "Bot username", "Bot name")
 
         return True
 
@@ -655,6 +1224,10 @@ class Plugin(BasePlugin):
             # Not watching this user, or already accepted
             return
 
+        if self.is_never_ban(user):
+            self.probed_users.pop(user, None)
+            return
+
         if state == "requesting_shares" and source != "peer":
             # Waiting for the real numbers from the peer, ignore server stats
             return
@@ -673,7 +1246,8 @@ class Plugin(BasePlugin):
         if self.is_sus_counts(num_files, num_folders):
             if state.startswith("requesting"):
                 self.pattern_flagged[user] = (num_files, num_folders, time.monotonic())
-                self.punish(user, "Suspicious share pattern (%d files / %d folders)" % (num_files, num_folders))
+                counts = "%d files / %d folders" % (num_files, num_folders)
+                self.punish(user, "Suspicious share pattern (%s)" % counts, "Suspicious pattern: %s" % counts)
             return
 
         if num_files >= self.settings["num_files"] and num_folders >= self.settings["num_folders"]:
@@ -697,12 +1271,13 @@ class Plugin(BasePlugin):
             self.core.userbrowse.request_user_shares(user)
             return
 
-        self.punish(user, "Leecher detected (%d files / %d folders)" % (num_files, num_folders), timed=True)
+        counts = "%d files / %d folders" % (num_files, num_folders)
+        self.punish(user, "Leecher detected (%s)" % counts, counts, timed=True)
 
     # Notifications #
 
     def upload_queued_notification(self, user, virtual_path, real_path):
-        if user in self.probed_users:
+        if user in self.probed_users or self.is_never_ban(user):
             return
 
         self.probed_users[user] = "requesting_stats"
@@ -760,6 +1335,8 @@ class Plugin(BasePlugin):
 
     @staticmethod
     def format_duration(seconds):
+        if seconds >= 172800:
+            return "%.1f days" % (seconds / 86400)
         if seconds >= 3600:
             return "%.1f h" % (seconds / 3600)
         return "%.1f min" % (seconds / 60)
@@ -841,8 +1418,16 @@ class Plugin(BasePlugin):
 
         # Only undo what the speed check itself did, never a ban/ignore from elsewhere
         delay = self.get_unban_delay()
+        details = "Too slow: %s" % self.format_speed(average_speed)
+
+        if banned_by_us or ignored_by_us:
+            record = self.database.get(user, "slow")
+            offences = (record["offences"] if record is not None else 0) + 1
+            self.database.save(user, "slow", details, offences, time.time() + delay if delay > 0 else None,
+                               banned=banned_by_us, ignored=ignored_by_us)
+            self.database.add_event(user, "slow", "caught", details)
+
         if delay > 0 and (banned_by_us or ignored_by_us):
-            self.pending_unbans[user] = (time.monotonic() + delay, banned_by_us, ignored_by_us)
             actions.append("unban in %s" % self.format_duration(delay))
 
         message = self.settings["speed_message"]
@@ -854,30 +1439,46 @@ class Plugin(BasePlugin):
         self.log("Too slow (%s): %s. Action: %s.",
                  (self.format_speed(average_speed), user, ", ".join(actions) or "logged only"))
 
-    def process_unbans(self):
-        """Lift speed check bans/ignores once their time is up."""
-        if not self.pending_unbans or not self.settings["speed_unban"]:
+    def undo_slow_punishment(self, record, reason):
+        """Undo only what the speed check did, unless the user is also a detected leecher."""
+
+        network_filter = self.core.network_filter
+        user = record["user"]
+        actions = []
+
+        self.database.deactivate(user, "slow")
+
+        if self.database.is_active(user, "leecher"):
             return
 
-        now = time.monotonic()
+        if record["banned"] and network_filter.is_user_banned(user):
+            network_filter.unban_user(user)
+            actions.append("unbanned")
 
-        for user, (unban_at, banned_by_us, ignored_by_us) in list(self.pending_unbans.items()):
-            if now < unban_at:
-                continue
+        if record["ignored"] and network_filter.is_user_ignored(user):
+            network_filter.unignore_user(user)
+            actions.append("unignored")
 
-            del self.pending_unbans[user]
-            actions = []
+        if actions:
+            self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions)))
 
-            if banned_by_us and self.core.network_filter.is_user_banned(user):
-                self.core.network_filter.unban_user(user)
-                actions.append("unbanned")
+    def process_unbans(self):
+        """Lift speed check bans/ignores once their time is up."""
 
-            if ignored_by_us and self.core.network_filter.is_user_ignored(user):
-                self.core.network_filter.unignore_user(user)
-                actions.append("unignored")
+        network_filter = self.core.network_filter
 
-            if actions:
-                self.log("Speed check time is up: %s. Action: %s.", (user, ", ".join(actions)))
+        for record in self.database.get_active("slow"):
+            user = record["user"]
+
+            # Unbanned by hand in Nicotine+, so a later manual ban isn't ours to lift
+            if not network_filter.is_user_banned(user) and not network_filter.is_user_ignored(user):
+                self.database.deactivate(user, "slow")
+
+        if not self.settings["speed_unban"]:
+            return
+
+        for record in self.database.get_expired("slow", time.time()):
+            self.undo_slow_punishment(record, "Speed check time is up")
 
     def check_speeds(self):
         now = time.monotonic()
@@ -944,7 +1545,8 @@ class Plugin(BasePlugin):
                 del self.messaged_users[user]
 
         for user in active:
-            if self.settings["speed_exempt_buddies"] and user in self.core.buddies.users:
+            if self.is_never_ban(user) or (
+                    self.settings["speed_exempt_buddies"] and user in self.core.buddies.users):
                 self.user_states.pop(user, None)
                 continue
 
