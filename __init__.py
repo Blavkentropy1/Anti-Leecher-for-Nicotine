@@ -22,6 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import sys
 import time
 
 from pynicotine.events import events
@@ -46,6 +47,25 @@ class Plugin(BasePlugin):
     # Upload statuses that count as "queued by the user" for the speed check threshold
     PENDING_STATUSES = ("queued", "getting status", "transferring")
 
+    # Side menu of the settings dialog. Options missing here end up under "Other".
+    SETTINGS_PAGES = (
+        ("Leechers", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
+                      "auto_unban")),
+        ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit")),
+        ("Message", ("send_message_to_leechers", "open_private_chat", "message")),
+        ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
+                               "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
+                               "sus_custom_patterns")),
+        ("Bots", ("sus_username_u13", "bot_username_prefixes")),
+        ("Slow users", ("speed_ban", "speed_ignore", "speed_exempt_buddies", "speed_min", "speed_unit",
+                        "speed_period", "speed_period_unit")),
+        ("Slow: threshold", ("speed_require_threshold", "speed_min_downloads", "speed_min_size",
+                             "speed_min_size_unit")),
+        ("Slow: unban + PM", ("speed_unban", "speed_unban_time", "speed_unban_unit", "speed_send_message",
+                              "speed_message")),
+        ("Detected users", ("detected_leechers",)),
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -69,6 +89,10 @@ class Plugin(BasePlugin):
             "bot_username_prefixes": [],
             "auto_unban": True,
             "detected_leechers": [],
+            "leech_unban": False,
+            "leech_unban_time": "6",
+            "leech_unban_unit": "Hours",
+            "leech_ban_expiry": [],  # internal, "<unix time> <username>" entries, kept between restarts
 
             # Minimum speed check
             "speed_ban": False,
@@ -108,6 +132,16 @@ class Plugin(BasePlugin):
             "auto_unban": {
                 "description": "Automatically unban/unignore detected leechers when they start sharing enough",
                 "type": "bool"
+            },
+            "leech_unban": {
+                "description": "Only ban/ignore leechers for a set amount of time (not bots or suspicious patterns)",
+                "type": "bool"
+            },
+            "leech_unban_time": {"description": "Leecher ban length:", "type": "string"},
+            "leech_unban_unit": {
+                "description": "Time unit:",
+                "type": "dropdown",
+                "options": ("Minutes", "Hours")
             },
             "detected_leechers": {
                 "description": "Detected leechers",
@@ -219,6 +253,11 @@ class Plugin(BasePlugin):
         self.last_tick = None
         self.warned_invalid = False
 
+        # Settings dialog class and its original method, while the side menu is installed
+        self.patched_dialog = None
+        self.original_add_options = None
+        self.menu_failed = False
+
     def loaded_notification(self):
         # Nicotine+ names plugins after their folder. A leading space makes the
         # saved settings line start with whitespace, which the config parser
@@ -255,14 +294,108 @@ class Plugin(BasePlugin):
             events.cancel_scheduled(self.timer_id)
             self.timer_id = None
 
+        self.remove_settings_menu()
         self.user_states.clear()
         self.offsets.clear()
         self.pending_unbans.clear()
         self.messaged_users.clear()
 
+    # Settings side menu #
+
+    def install_settings_menu(self):
+        """Nicotine+ only shows plugin settings as one long list, so rearrange our
+        own dialog into pages. Does nothing in headless mode, and falls back to
+        the normal list if a Nicotine+ update changes the dialog."""
+
+        if self.patched_dialog is not None or self.menu_failed:
+            return
+
+        # Only loaded once the preferences have been opened
+        module = sys.modules.get("pynicotine.gtkgui.dialogs.pluginsettings")
+        dialog_class = getattr(module, "PluginSettings", None)
+
+        if dialog_class is None:
+            return
+
+        original = getattr(dialog_class, "_add_options", None)
+
+        if original is None:
+            self.menu_failed = True
+            self.log("Settings side menu isn't supported by this Nicotine+ version, using the normal list.")
+            return
+
+        plugin = self
+
+        def add_options(dialog, *args, **kwargs):
+            original(dialog, *args, **kwargs)
+
+            # Leave the dialogs of other plugins alone
+            if dialog.plugin_id != plugin.internal_name:
+                return
+
+            try:
+                plugin.build_settings_menu(dialog)
+            except Exception as error:
+                plugin.log("Couldn't build the settings side menu, using the normal list: %s", error)
+                original(dialog, *args, **kwargs)
+
+        dialog_class._add_options = add_options
+        self.patched_dialog = dialog_class
+        self.original_add_options = original
+
+    def remove_settings_menu(self):
+        if self.patched_dialog is not None:
+            self.patched_dialog._add_options = self.original_add_options
+            self.patched_dialog = None
+            self.original_add_options = None
+
+    def build_settings_menu(self, dialog):
+        from gi.repository import Gtk
+
+        container = dialog.primary_container
+        rows = list(container)
+        names = [name for name, data in dialog.plugin_settings.items() if data.get("type")]
+
+        if len(rows) != len(names):
+            raise RuntimeError("unexpected dialog layout")
+
+        def add(box, widget):
+            # GTK 4 / GTK 3
+            (box.append if hasattr(box, "append") else box.add)(widget)
+
+        widgets = dict(zip(names, rows))
+        listed = {name for _title, page_names in self.SETTINGS_PAGES for name in page_names}
+        pages = [*self.SETTINGS_PAGES, ("Other", [name for name in names if name not in listed])]
+
+        stack = Gtk.Stack(hexpand=True, vexpand=True, vhomogeneous=False, visible=True)
+        sidebar = Gtk.StackSidebar(stack=stack, visible=True)
+        layout = Gtk.Box(spacing=18, visible=True)
+
+        for row in rows:
+            container.remove(row)
+
+        for title, page_names in pages:
+            page_rows = [widgets[name] for name in page_names if name in widgets]
+
+            if not page_rows:
+                continue
+
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
+
+            for row in page_rows:
+                add(page, row)
+
+            stack.add_titled(page, title, title)
+
+        add(layout, sidebar)
+        add(layout, stack)
+        add(container, layout)
+
     def tick(self):
         try:
+            self.install_settings_menu()
             self.sync_detected_leechers()
+            self.process_leech_unbans()
             self.process_unbans()
             self.check_speeds()
         except Exception as error:
@@ -358,7 +491,42 @@ class Plugin(BasePlugin):
 
         self.send_lines(user, lines)
 
-    def punish(self, user, reason):
+    def get_leech_ban_seconds(self):
+        """Length of a leecher ban, or 0 if timed bans are off/invalid."""
+        if not self.settings["leech_unban"]:
+            return 0.0
+
+        unit = str(self.settings["leech_unban_unit"]).strip().lower()
+        return max(0.0, self._to_float(self.settings["leech_unban_time"])) * self.TIME_UNITS.get(unit, 3600.0)
+
+    def clear_leech_timer(self, user):
+        self.settings["leech_ban_expiry"] = [
+            entry for entry in self.settings["leech_ban_expiry"] if entry.partition(" ")[2] != user
+        ]
+
+    def process_leech_unbans(self):
+        """Lift timed leecher bans. The user is checked again on their next request."""
+        if not self.settings["leech_unban"]:
+            return
+
+        now = time.time()
+
+        for entry in list(self.settings["leech_ban_expiry"]):
+            expires_at, _, user = entry.partition(" ")
+
+            if now < self._to_float(expires_at):
+                continue
+
+            # Removed by the plugin itself, not by hand
+            self.known_leechers.discard(user)
+
+            if user in self.settings["detected_leechers"]:
+                self.settings["detected_leechers"].remove(user)
+
+            self.probed_users.pop(user, None)
+            self.undo_punishment(user, "Leecher ban time is up")
+
+    def punish(self, user, reason, timed=False):
         actions = []
 
         if self.settings["ban_leechers"]:
@@ -385,6 +553,13 @@ class Plugin(BasePlugin):
 
         self.known_leechers.add(user)
 
+        ban_seconds = self.get_leech_ban_seconds() if timed else 0.0
+        self.clear_leech_timer(user)
+
+        if ban_seconds > 0:
+            self.settings["leech_ban_expiry"].append("%d %s" % (time.time() + ban_seconds, user))
+            actions.append("expires in %g minutes" % (ban_seconds / 60))
+
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
 
     def accept(self, user, num_files, num_folders, is_buddy=False):
@@ -410,6 +585,8 @@ class Plugin(BasePlugin):
             self.undo_punishment(user, "Now meets requirements")
 
     def undo_punishment(self, user, reason):
+        self.clear_leech_timer(user)
+
         network_filter = self.core.network_filter
         actions = []
 
@@ -520,7 +697,7 @@ class Plugin(BasePlugin):
             self.core.userbrowse.request_user_shares(user)
             return
 
-        self.punish(user, "Leecher detected (%d files / %d folders)" % (num_files, num_folders))
+        self.punish(user, "Leecher detected (%d files / %d folders)" % (num_files, num_folders), timed=True)
 
     # Notifications #
 
