@@ -164,7 +164,7 @@ class Plugin(BasePlugin):
         ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
                                "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
                                "sus_custom_patterns")),
-        ("Bots", ("sus_username_u13", "bot_username_prefixes")),
+        ("Bots", ("sus_username_u13", "bot_username_prefixes", "bot_username_patterns")),
         ("Slow users", ("speed_ban", "speed_ignore", "speed_exempt_buddies", "speed_min", "speed_unit",
                         "speed_period", "speed_period_unit")),
         ("Slow: threshold", ("speed_require_threshold", "speed_min_downloads", "speed_min_size",
@@ -195,6 +195,7 @@ class Plugin(BasePlugin):
             "circumvention_window": 10,
             "sus_username_u13": False,
             "bot_username_prefixes": [],
+            "bot_username_patterns": [],
             "auto_unban": True,
             "detected_leechers": [],
             "leech_unban": False,
@@ -307,6 +308,10 @@ class Plugin(BasePlugin):
                 "description": "Bot username prefixes (e.g. optbatch, musicpilot, slsk_):",
                 "type": "list string"
             },
+            "bot_username_patterns": {
+                "description": "Bot username patterns (regular expressions, case-sensitive):",
+                "type": "list string"
+            },
 
             # Minimum speed check
             "speed_ban": {
@@ -364,6 +369,7 @@ class Plugin(BasePlugin):
         self.probed_users = {}
         self.invalid_patterns_logged = set()
         self.invalid_lengths_logged = set()
+        self.invalid_regexes_logged = set()
         self.database = None
 
         # Ban circumvention
@@ -1037,6 +1043,33 @@ class Plugin(BasePlugin):
 
         return bool(self.settings["sus_more_folders_than_files"] and num_folders > num_files)
 
+    def matches_bot_pattern(self, user):
+        for entry in self.settings["bot_username_patterns"]:
+            pattern = entry.strip()
+
+            if not pattern:
+                continue
+
+            try:
+                regex = re.compile(pattern)
+            except re.error as error:
+                if pattern not in self.invalid_regexes_logged:
+                    self.invalid_regexes_logged.add(pattern)
+                    self.log("Ignoring invalid bot username pattern '%s': %s", (pattern, error))
+                continue
+
+            # Something like ".*" or "a*" would ban everyone
+            if regex.search(""):
+                if pattern not in self.invalid_regexes_logged:
+                    self.invalid_regexes_logged.add(pattern)
+                    self.log("Ignoring bot username pattern '%s', since it matches every username.", pattern)
+                continue
+
+            if regex.search(user):
+                return True
+
+        return False
+
     def is_bot_username(self, user):
         """True if the username matches an enabled bot username pattern."""
 
@@ -1046,6 +1079,9 @@ class Plugin(BasePlugin):
         )
 
         if prefixes and user.startswith(prefixes):
+            return True
+
+        if self.matches_bot_pattern(user):
             return True
 
         return bool(self.settings["sus_username_u13"] and len(user) == 13 and user.startswith("u"))
