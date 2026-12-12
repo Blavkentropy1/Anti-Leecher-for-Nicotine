@@ -59,6 +59,18 @@ class BanDatabase:
             event TEXT NOT NULL,
             reason TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS ended (
+            user TEXT NOT NULL,
+            category TEXT NOT NULL,
+            time REAL NOT NULL,
+            PRIMARY KEY (user, category)
+        );
+        CREATE TABLE IF NOT EXISTS removed_totals (
+            event TEXT NOT NULL,
+            category TEXT NOT NULL,
+            users INTEGER NOT NULL,
+            PRIMARY KEY (event, category)
+        );
         CREATE INDEX IF NOT EXISTS events_by_type ON events (event, category, time);
         PRAGMA user_version = 1;
     """
@@ -100,10 +112,52 @@ class BanDatabase:
         self.connection.execute(
             "INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
             (user, category, reason, offences, expires_at, bool(banned), bool(ignored)))
+        self.connection.execute("DELETE FROM ended WHERE user = ? AND category = ?", (user, category))
 
     def deactivate(self, user, category):
-        self.connection.execute(
-            "UPDATE bans SET active = 0 WHERE user = ? AND category = ?", (user, category))
+        changed = self.connection.execute(
+            "UPDATE bans SET active = 0 WHERE user = ? AND category = ? AND active", (user, category)).rowcount
+
+        if changed:
+            self.connection.execute("INSERT OR REPLACE INTO ended VALUES (?, ?, ?)", (user, category, time.time()))
+
+    def remove_old(self, max_age):
+        """Delete users whose last ban ended more than max_age seconds ago. Returns how
+        many were deleted. They stay included in the total statistics."""
+
+        now = time.time()
+        execute = self.connection.execute
+        execute("BEGIN IMMEDIATE")
+
+        try:
+            # Bans that ended before end times were saved count from now
+            execute("INSERT OR IGNORE INTO ended SELECT user, category, ? FROM bans WHERE NOT active", (now,))
+
+            old = execute(
+                "SELECT user, category FROM bans JOIN ended USING (user, category) "
+                "WHERE NOT active AND time < ?", (now - max_age,)).fetchall()
+
+            for user, category in old:
+                for (event,) in execute(
+                        "SELECT DISTINCT event FROM events WHERE user = ? AND category = ?",
+                        (user, category)).fetchall():
+                    execute("INSERT OR IGNORE INTO removed_totals VALUES (?, ?, 0)", (event, category))
+                    execute("UPDATE removed_totals SET users = users + 1 WHERE event = ? AND category = ?",
+                            (event, category))
+
+                for table in ("events", "ended", "bans"):
+                    execute("DELETE FROM %s WHERE user = ? AND category = ?" % table, (user, category))
+
+            execute("COMMIT")
+        except sqlite3.Error:
+            execute("ROLLBACK")
+            raise
+
+        if old:
+            # Give the freed space back
+            execute("VACUUM")
+
+        return len(old)
 
     def reset_offences(self, user, category):
         self.connection.execute(
@@ -115,9 +169,16 @@ class BanDatabase:
             (time.time() if when is None else when, user, category, event, reason))
 
     def count_users(self, event, category, since=0):
-        return self.connection.execute(
+        count = self.connection.execute(
             "SELECT COUNT(DISTINCT user) FROM events WHERE event = ? AND category = ? AND time >= ?",
             (event, category, since)).fetchone()[0]
+
+        if not since:
+            removed = self.connection.execute(
+                "SELECT users FROM removed_totals WHERE event = ? AND category = ?", (event, category)).fetchone()
+            count += removed[0] if removed else 0
+
+        return count
 
 
 class Plugin(BasePlugin):
@@ -142,6 +203,7 @@ class Plugin(BasePlugin):
     SETTINGS_WIDTH = 900
     SETTINGS_HEIGHT = 640
     MAX_LISTED_BANS = 300        # rows on the detected users page
+    CLEANUP_INTERVAL = 86400.0   # seconds between database cleanups
 
     # Filter on the detected users page: name, label, label of the button that unbans them all
     BAN_FILTERS = (
@@ -158,7 +220,7 @@ class Plugin(BasePlugin):
         ("Leechers", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
                       "auto_unban")),
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
-                       "leech_repeat_lengths")),
+                       "leech_repeat_lengths", "forget_days")),
         ("Never ban", ("never_ban", "never_ban_removed")),
         ("Message", ("send_message_to_leechers", "open_private_chat", "message")),
         ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
@@ -204,6 +266,7 @@ class Plugin(BasePlugin):
             "leech_ban_expiry": [],  # only read once, to move old timers to the database
             "leech_escalate": False,
             "leech_repeat_lengths": "24h, 7d, permanent",
+            "forget_days": 90,
             "never_ban": [],
             "never_ban_removed": False,
 
@@ -263,6 +326,11 @@ class Plugin(BasePlugin):
             "leech_repeat_lengths": {
                 "description": "2nd, 3rd, 4th… ban (m, h, d, w or permanent):",
                 "type": "string"
+            },
+            "forget_days": {
+                "description": "Forget users who haven't been banned for this many days (0 = never):",
+                "type": "int",
+                "minimum": 0
             },
             "never_ban": {
                 "description": "Never ban these users",
@@ -370,6 +438,7 @@ class Plugin(BasePlugin):
         self.invalid_patterns_logged = set()
         self.invalid_lengths_logged = set()
         self.invalid_regexes_logged = set()
+        self.next_cleanup = 0
         self.database = None
 
         # Ban circumvention
@@ -522,6 +591,29 @@ class Plugin(BasePlugin):
             if user not in detected and not (
                     network_filter.is_user_banned(user) or network_filter.is_user_ignored(user)):
                 self.database.deactivate(user, "leecher")
+
+    def clean_database(self):
+        """Once a day, and when the plugin starts."""
+
+        now = time.time()
+
+        if now < self.next_cleanup:
+            return
+
+        self.next_cleanup = now + self.CLEANUP_INTERVAL
+        days = self.settings["forget_days"]
+
+        if days <= 0:
+            return
+
+        try:
+            removed = self.database.remove_old(days * 86400.0)
+        except sqlite3.Error as error:
+            self.log("Couldn't clean up the database, trying again tomorrow: %s", error)
+            return
+
+        if removed:
+            self.log("Database cleanup: forgot %d users who haven't been banned for %d days.", (removed, days))
 
     def is_never_ban(self, user):
         return any(user == entry.strip() for entry in self.settings["never_ban"])
@@ -975,6 +1067,7 @@ class Plugin(BasePlugin):
             self.process_leech_unbans()
             self.refresh_timer_view()
             self.process_unbans()
+            self.clean_database()
             self.check_speeds()
         except Exception as error:
             self.log("Timer error: %s", error)
