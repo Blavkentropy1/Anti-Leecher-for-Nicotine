@@ -44,7 +44,7 @@ If you're here just to download and not contribute, go use Spotify or rip YouTub
 
 > Don't run this alongside AL++ or another copy of Anti-Leecher. They'd act on the same users and undo each other's work.
 
-![Detected users page with ban timers](screenshots/detected-users.png)
+<img width="890" height="630" alt="detected-users" src="https://github.com/user-attachments/assets/5d69df40-eaff-4dc5-9999-171824c0b34c" />
 
 ## Settings
 
@@ -52,7 +52,8 @@ Settings are split into pages, listed in the menu on the left. If a Nicotine+ up
 
 ### Leechers
 
-![Leechers page](screenshots/leechers.png)
+<img width="890" height="630" alt="leechers" src="https://github.com/user-attachments/assets/bef3b478-214c-4058-b420-7f30ec702086" /><img width="890" height="630" alt="ban-timer" src="https://github.com/user-attachments/assets/d415f150-5105-4ba5-bc1c-eea590d46f9c" />
+
 
 | Setting | What it does |
 |---|---|
@@ -64,7 +65,9 @@ Settings are split into pages, listed in the menu on the left. If a Nicotine+ up
 
 ### Ban timer
 
-![Ban timer page](screenshots/ban-timer.png)
+<img width="890" height="630" alt="suspicious-shares" src="https://github.com/user-attachments/assets/2d604974-1951-4fe2-a3f8-a134b7337800" />
+<img width="890" height="630" alt="ban-timer" src="https://github.com/user-attachments/assets/93feb881-a879-42ad-b230-1664cdf056d7" />
+
 
 | Setting | What it does |
 |---|---|
@@ -101,7 +104,8 @@ The count goes back to zero when the user shares enough, when you unban them, or
 
 ### Suspicious shares and bots
 
-![Suspicious shares page](screenshots/suspicious-shares.png)
+<img width="890" height="630" alt="suspicious-shares" src="https://github.com/user-attachments/assets/08831212-c2f8-4294-a671-0649fa9466a5" />
+
 
 | Setting | What it does |
 |---|---|
