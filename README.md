@@ -4,6 +4,8 @@ A **personal plugin** for [Nicotine+](https://github.com/Nicotine-Plus/nicotine-
 When someone queues a download from you, it checks how much they share. If it's not enough, it acts:
 
 - **Leechers get banned and ignored.** You set the minimum number of shared files and folders.
+- **Timed bans (optional).** Ban leechers for a few hours instead of forever. When the time is up they're unbanned, and checked again the next time they queue something.
+- **Longer bans for repeat offenders (optional).** Each time they're caught again the ban gets longer, up to a permanent one. The count starts over once they share enough.
 - **IP blocking (optional).** Blocks the leecher's IP too. If the IP isn't known yet, it's looked up from the server automatically.
 - **Warning message (optional).** Send leechers a private message telling them to start sharing, or don't.
 - **Suspicious share detector.** Catches users sharing "fake" amounts often used to get past share limits:
@@ -11,20 +13,20 @@ When someone queues a download from you, it checks how much they share. If it's 
   - **Divisible by 25 (optional).** File and folder counts both divisible by 25, like `150/25` or `1000/100`.
   - **More folders than files (optional).**
 - **Ban circumvention (optional).** Bots that tweak their counts right after being flagged (e.g. +1 file) to look legit stay banned.
-- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`), plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
+- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`) or matches a pattern you add, plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
 - **Minimum download speed (optional).** Ban, ignore or message users who download from you too slowly. Can be limited to users with enough queued downloads, can skip buddies, and can lift the ban after a set time.
 - **0-file users get a second look.** SoulseekQt only reports share counts to the server once at startup, so users who show 0 files are double-checked by asking their client directly before anything happens.
 - **Auto-unban.** If a detected leecher starts sharing enough, they're unbanned and unignored automatically. Bans you made by hand are never touched.
 - **Buddies are always safe.** Users on your buddy list are never flagged.
-- **Undo from the settings.** Remove someone from the *Detected leechers* list and their ban, ignore and IP block are lifted in Nicotine+.
+- **Never ban list.** For people you trust but don't want as buddies.
+- **See who's banned and why.** The *Detected users* page shows the reason, a live countdown to the unban and simple statistics. Filter by timed or permanent bans, and unban one, several or all users.
 
-All the optional detectors and the speed check start **off**, so nothing new happens until you turn it on.
+All the optional detectors, timed bans and the speed check start **off**, so nothing new happens until you turn it on.
 
 ## Why?
 
 Because this is **Soulseek, not Soul-take**.
 If you're here just to download and not contribute, go use Spotify or rip YouTube.
-
 
 ## Installation
 
@@ -35,29 +37,75 @@ If you're here just to download and not contribute, go use Spotify or rip YouTub
 3. Click **Settings** to set your minimum files/folders and choose what happens to leechers.
 4. Done.
 
-**Updating:** replace the folder, then turn the plugin off and on again (or restart Nicotine+). Your settings are kept.
+**Updating:** replace `__init__.py` and `PLUGININFO` in the plugin folder, then turn the plugin off and on again (or restart Nicotine+). Your settings are kept.
+
+> **Don't delete the whole folder when updating.** Your ban timers, ban history and statistics are in `anti_leecher.db` (and the `-wal` / `-shm` files next to it) in the same folder. They contain other people's usernames, so don't share them.
 
 > Don't run this alongside AL++ or another copy of Anti-Leecher. They'd act on the same users and undo each other's work.
 
-<img width="1199" height="2064" alt="Screenshot_20261206_151304" src="https://github.com/user-attachments/assets/04b17f35-8e88-47fe-a292-c300fc67364e" />
+<img width="890" height="630" alt="detected-users" src="https://github.com/user-attachments/assets/1fa008a2-3567-447d-bc03-ed8f0a75370e" />
+
 
 ## Settings
 
+Settings are split into pages, listed in the menu on the left. If a Nicotine+ update ever breaks the menu, the plugin falls back to one long list with the same settings.
+
 ### Leechers
+
+<img width="890" height="630" alt="leechers" src="https://github.com/user-attachments/assets/e775c010-780b-453d-a09f-c1eafef9b61f" />
+
 
 | Setting | What it does |
 |---|---|
-| Private chat message | Message sent to leechers. Each line is sent separately; `%files%` and `%folders%` are replaced with your minimums. |
-| Open chat tabs when sending private messages | Opens a chat tab for each message sent. |
 | Minimum shared files / folders | Users below either number are treated as leechers. |
-| Send PM to leechers | Send the message above when a leecher is detected. |
 | Ban leechers | Ban detected leechers. |
 | Ignore leechers | Ignore detected leechers. |
 | Block leecher IP | Also block their IP address. |
 | Automatically unban/unignore… | Lift the plugin's ban/ignore when a detected leecher starts sharing enough. |
-| Detected leechers | Everyone the plugin has flagged. Remove a name to unban them. |
+
+### Ban timer
+
+<img width="890" height="630" alt="ban-timer" src="https://github.com/user-attachments/assets/cce806c8-abd2-4e74-87e8-cf6b20dc4990" />
+
+
+| Setting | What it does |
+|---|---|
+| Only ban/ignore leechers for a set amount of time | Turns timed bans on. Suspicious users and bots are still banned permanently. |
+| Leecher ban length + Time unit | How long the first ban lasts. |
+| Longer bans for repeat offenders | Use the lengths below when someone is caught again. Needs timed bans to be on. |
+| 2nd, 3rd, 4th… ban | Ban lengths separated by commas, using `m`, `h`, `d`, `w` or `permanent`. The last one is used for every ban after that. |
+| Forget users who haven't been banned for this many days | Once a day, deletes users from the database whose last ban ended this long ago (default 90, `0` = never). Their repeat offender count starts over. Anyone still banned is kept, and the total statistics don't change. |
+
+With a ban length of 6 hours and the default `24h, 7d, permanent`:
+
+| Caught | Ban |
+|---|---|
+| 1st time | 6 hours |
+| 2nd time | 24 hours |
+| 3rd time | 7 days |
+| 4th time | Permanent |
+
+The count goes back to zero when the user shares enough, when you unban them, when you add them to the never ban list, or when they're forgotten after the number of days set above. New lengths apply from the next ban, not to timers already running.
+
+### Never ban
+
+| Setting | What it does |
+|---|---|
+| Never ban these users | These users skip every check, including the speed check. Adding someone lifts any ban the plugin gave them. |
+| Add users to this list when you remove them from the detected leechers list | Also applies to **Unban Selected**, but not to **Unban All**. |
+
+### Message
+
+| Setting | What it does |
+|---|---|
+| Send PM to leechers | Send the message below when a leecher is detected. |
+| Open chat tabs when sending private messages | Opens a chat tab for each message sent. |
+| Private chat message | Message sent to leechers. Each line is sent separately; `%files%` and `%folders%` are replaced with your minimums. |
 
 ### Suspicious shares and bots
+
+<img width="890" height="630" alt="suspicious-shares" src="https://github.com/user-attachments/assets/f0c73bc7-660a-4591-8965-64598416b292" />
+
 
 | Setting | What it does |
 |---|---|
@@ -70,10 +118,18 @@ If you're here just to download and not contribute, go use Spotify or rip YouTub
 | Ban circumvention window | How many seconds after being flagged a count change counts as circumvention (default 10). |
 | Treat 13-character usernames starting with 'u' as bots | Bans names like `uXXXXXXXXXXXX`. |
 | Bot username prefixes | One per entry. Anyone whose name starts with one of these is banned as a bot. |
+| Bot username patterns | One [regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax) per entry, case-sensitive. Use `^` and `$` to match the whole name. Invalid patterns are skipped and logged. |
 
-Suspicious users and bots are handled with the same actions as leechers (ban, ignore, IP block, PM).
+<img width="890" height="630" alt="bots" src="https://github.com/user-attachments/assets/f27a010a-b147-401d-bf5b-d684fd96706b" />
 
-### Minimum download speed
+
+For example, `^[a-z]+[A-Z][a-z]+[0-9]{4}$` matches names like `quietRiver4821`. Real people use names like that too (e.g. `musicLover1985`), and bots are banned permanently **even if they share enough**, so check *Detected users* now and then and put anyone caught by mistake on the **Never ban** list.
+
+Suspicious users and bots are handled with the same actions as leechers (ban, ignore, IP block, PM), but never get a timer.
+
+### Slow users (minimum download speed)
+
+These settings are on the **Slow users**, **Slow: threshold** and **Slow: unban + PM** pages.
 
 | Setting | What it does |
 |---|---|
@@ -83,9 +139,20 @@ Suspicious users and bots are handled with the same actions as leechers (ban, ig
 | Never speed ban buddies | Skip buddies. |
 | Only enforce speed bans if number or size of queued downloads is above the threshold | Only check users who queued at least this many downloads **or** this much in total. |
 | Number of downloads / Total size of downloads + Size unit | The threshold for the option above. |
-| Unban after set amount of time + Amount of time + Time unit | Lift speed bans after a while. Only undoes bans/ignores the speed check made. Nicotine+ must stay open. |
+| Unban after set amount of time + Amount of time + Time unit | Lift speed bans after a while. Only undoes bans/ignores the speed check made. |
 | Send a PM to users who are too slow | Message slow users (works without ban/ignore). |
 | Private message to send to users who are too slow | The message. |
+
+### Detected users
+
+The top list shows everyone the plugin has caught, why, and when they'll be unbanned. Above it are the statistics: users caught today and in total, and how many started sharing afterwards.
+
+| Control | What it does |
+|---|---|
+| All / Timer / Permanent | Filter the top list. |
+| Unban Selected | Unban the selected users straight away. Use Ctrl or Shift to select several. |
+| Unban All… | Unban everyone the filter shows, after asking first. Bans you made by hand are kept. |
+| Detected leechers | The editable list. Remove names and click **Apply** to unban them. |
 
 ## FAQ
 
@@ -99,15 +166,15 @@ Suspicious users and bots are handled with the same actions as leechers (ban, ig
 
 **Q: Someone got banned by mistake. How do I undo it?**
 
-**A:** Open the plugin settings, remove them from **Detected leechers** and click OK. Their ban, ignore and IP block are lifted within a couple of seconds. They're safe until you restart Nicotine+. After that, they can be flagged again if they still don't share enough.
+**A:** Open the plugin settings, go to **Detected users**, select them and click **Unban Selected**. They're left alone until you restart Nicotine+ or reload the plugin. After that, they can be flagged again if they still don't share enough. To stop that, add them to **Never ban**.
 
 **Q: How do I make sure a friend never gets flagged?**
 
-**A:** Add them as a buddy. Buddies are always skipped.
+**A:** Add them as a buddy or put them on the **Never ban** list. Buddies skip the leecher checks, and the speed check too unless you turn off **Never speed ban buddies**. Never ban skips everything.
 
 **Q: Why was someone with lots of files banned for having 0?**
 
-**A:** The plugin asks their client for their share list, and their client sent back an empty one. That usually means their files are shared with buddies only, or they hide their shares from strangers. Remove them from **Detected leechers** (or add them as a buddy) if you want to let them through.
+**A:** The plugin asks their client for their share list, and their client sent back an empty one. That usually means their files are shared with buddies only, or they hide their shares from strangers. Remove them from **Detected leechers** (or add them to **Never ban**) if you want to let them through.
 
 **Q: What's a "suspicious pattern"?**
 
@@ -117,14 +184,17 @@ Suspicious users and bots are handled with the same actions as leechers (ban, ig
 
 **A:** It can be. Real users occasionally land on round numbers, so it's off by default. Also, a banned leecher who later shares a round amount (like 2000/100) still counts as suspicious, so auto-unban won't lift their ban. Remove them from **Detected leechers** by hand if that happens.
 
-**Q: A speed ban didn't lift after I restarted Nicotine+.**
+**Q: Do ban timers keep running while Nicotine+ is closed?**
 
-**A:** Timed speed unbans only run while Nicotine+ is open. If you close it before the time is up, unban the user by hand.
+**A:** Yes. The unban time is saved, so a ban that ran out in the meantime is lifted the next time you start Nicotine+.
+
+**Q: Someone's timer ran out and they're still not sharing. What happens?**
+
+**A:** They're checked again the next time they queue a download from you, and banned again if they still don't share enough. Turn on **Longer bans for repeat offenders** to make each ban longer.
 
 **Q: Will the speed check unban someone I banned myself?**
 
 **A:** No. It only lifts bans and ignores it added itself.
-
 
 ## Credits
 
