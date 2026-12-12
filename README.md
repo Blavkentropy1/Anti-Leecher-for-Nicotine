@@ -118,8 +118,12 @@ The count goes back to zero when the user shares enough, when you unban them, or
 | Ban circumvention window | How many seconds after being flagged a count change counts as circumvention (default 10). |
 | Treat 13-character usernames starting with 'u' as bots | Bans names like `uXXXXXXXXXXXX`. |
 | Bot username prefixes | One per entry. Anyone whose name starts with one of these is banned as a bot. |
+| Bot username patterns | One [regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax) per entry, case-sensitive. Use `^` and `$` to match the whole name. Invalid patterns are skipped and logged. |
+
+For example, `^[a-z]+[A-Z][a-z]+[0-9]{4}$` matches names like `quietRiver4821`. Real people use names like that too (e.g. `musicLover1985`), and bots are banned permanently **even if they share enough**, so check *Detected users* now and then and put anyone caught by mistake on the **Never ban** list.
 
 Suspicious users and bots are handled with the same actions as leechers (ban, ignore, IP block, PM), but never get a timer.
+
 
 ### Slow users (minimum download speed)
 
