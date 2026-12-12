@@ -143,6 +143,13 @@ class Plugin(BasePlugin):
     SETTINGS_HEIGHT = 640
     MAX_LISTED_BANS = 300        # rows on the detected users page
 
+    # Filter on the detected users page: name, label, label of the button that unbans them all
+    BAN_FILTERS = (
+        ("all", "All", "Unban All…"),
+        ("timed", "Timer", "Unban All With Timer…"),
+        ("permanent", "Permanent", "Unban All Permanent…"),
+    )
+
     DATABASE_NAME = "anti_leecher.db"
     DURATION_UNITS = {"m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
 
@@ -382,6 +389,8 @@ class Plugin(BasePlugin):
         self.menu_failed = False
         self.opened_leechers = []  # detected leechers list when the settings dialog was opened
         self.resized_dialog = None  # (dialog, original width, original height)
+        self.ban_filter = "all"
+        self.filter_widgets = None   # (filter name -> radio button, unban all button)
         self.timer_view = None     # [list box, summary label, row keys, time labels] on the detected users page
 
     def loaded_notification(self):
@@ -642,16 +651,13 @@ class Plugin(BasePlugin):
         return "%d%s" % (number, suffix)
 
     def format_ban_status(self, record):
-        network_filter = self.core.network_filter
-        user = record["user"]
         expires_at = record["expires_at"]
 
-        if not (network_filter.is_user_banned(user) or network_filter.is_user_ignored(user)
-                or network_filter.is_user_ip_banned(user)):
+        if not self.is_punished(record["user"]):
             return "Not banned"
 
         if expires_at is None:
-            return "Stays banned"
+            return "Permanently banned"
 
         if not self.settings["leech_unban" if record["category"] == "leecher" else "speed_unban"]:
             return "Paused (ban timer is off)"
@@ -737,11 +743,39 @@ class Plugin(BasePlugin):
     def on_unban_selected(self, _button, dialog):
         self.unban_users(self.get_selected_bans(), dialog, self.settings["never_ban_removed"])
 
+    def is_punished(self, user):
+        network_filter = self.core.network_filter
+        return (network_filter.is_user_banned(user) or network_filter.is_user_ignored(user)
+                or network_filter.is_user_ip_banned(user))
+
+    def filter_bans(self, records, ban_filter):
+        if ban_filter == "timed":
+            return [record for record in records if record["expires_at"] is not None]
+
+        if ban_filter == "permanent":
+            return [record for record in records
+                    if record["expires_at"] is None and self.is_punished(record["user"])]
+
+        return records
+
+    def on_ban_filter(self, button, ban_filter):
+        # Also called for the button that was turned off
+        if button.get_active():
+            self.ban_filter = ban_filter
+            self.refresh_timer_view(force=True)
+
     def on_unban_all(self, _button, dialog):
         from pynicotine.gtkgui.widgets.dialogs import OptionDialog
 
-        users = {record["user"] for record in self.database.get_active()}
-        users.update(self.settings["detected_leechers"])
+        users = {record["user"] for record in self.filter_bans(self.database.get_active(), self.ban_filter)}
+        message = "Unban all %d users banned by this plugin, and clear the detected leechers list?"
+
+        if self.ban_filter == "all":
+            users.update(self.settings["detected_leechers"])
+        elif self.ban_filter == "timed":
+            message = "Unban the %d users whose ban has a timer? Permanent bans are kept."
+        else:
+            message = "Unban the %d permanently banned users? Bans with a timer are kept."
 
         if not users:
             return
@@ -749,7 +783,7 @@ class Plugin(BasePlugin):
         OptionDialog(
             parent=dialog,
             title="Unban All",
-            message="Unban all %d users banned by this plugin, and clear the detected leechers list?" % len(users),
+            message=message % len(users),
             destructive_response_id="ok",
             callback=self.on_unban_all_response,
             callback_data=(sorted(users), dialog)
@@ -788,10 +822,25 @@ class Plugin(BasePlugin):
         list_box.connect(
             "selected-rows-changed", lambda box: unban_selected.set_sensitive(bool(box.get_selected_rows())))
 
+        filter_box = Gtk.Box(spacing=18, visible=True)
+        radio_class = Gtk.CheckButton if Gtk.get_major_version() >= 4 else Gtk.RadioButton
+        radios = {}
+        self.ban_filter = "all"
+
+        for ban_filter, label, _unban_label in self.BAN_FILTERS:
+            radio = radio_class(group=next(iter(radios.values()), None), label=label, visible=True)
+            radio.set_active(ban_filter == self.ban_filter)
+            radio.connect("toggled", self.on_ban_filter, ban_filter)
+            radios[ban_filter] = radio
+            add(filter_box, radio)
+
+        self.filter_widgets = (radios, unban_all)
+
         frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
         add(frame_box, scrolled_window)
         add(frame_box, buttons)
         add(page, summary)
+        add(page, filter_box)
         add(page, Gtk.Frame(child=frame_box, visible=True))
 
         self.timer_view = [list_box, summary, None, []]
@@ -810,10 +859,17 @@ class Plugin(BasePlugin):
 
         from gi.repository import Gtk, Pango
 
-        records = self.database.get_active()
-        timed = sum(record["expires_at"] is not None for record in records)
-        summary_text = "%s\nListed now: %d with a timer, %d without." % (
-            self.format_statistics(), timed, len(records) - timed)
+        all_records = self.database.get_active()
+        records = self.filter_bans(all_records, self.ban_filter)
+        summary_text = self.format_statistics()
+        radios, unban_all = self.filter_widgets
+
+        for ban_filter, label, unban_label in self.BAN_FILTERS:
+            radios[ban_filter].set_label("%s (%d)" % (label, len(self.filter_bans(all_records, ban_filter))))
+
+            if ban_filter == self.ban_filter:
+                unban_all.set_label(unban_label)
+                unban_all.set_sensitive(bool(records))
 
         if len(records) > self.MAX_LISTED_BANS:
             summary_text += " Showing the first %d." % self.MAX_LISTED_BANS
