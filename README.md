@@ -75,6 +75,7 @@ Settings are split into pages, listed in the menu on the left. If a Nicotine+ up
 | Leecher ban length + Time unit | How long the first ban lasts. |
 | Longer bans for repeat offenders | Use the lengths below when someone is caught again. Needs timed bans to be on. |
 | 2nd, 3rd, 4th… ban | Ban lengths separated by commas, using `m`, `h`, `d`, `w` or `permanent`. The last one is used for every ban after that. |
+| Forget users who haven't been banned for this many days | Once a day, deletes users from the database whose last ban ended this long ago (default 90, `0` = never). Their repeat offender count starts over. Anyone still banned is kept, and the total statistics don't change. |
 
 With a ban length of 6 hours and the default `24h, 7d, permanent`:
 
