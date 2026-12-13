@@ -382,6 +382,7 @@ class UserList:
         self.popup_menu = UserPopupMenu(self.application, parent=self.list_box, callback=self.on_popup_menu)
         self.popup_menu.add_items(
             ("", None),
+            ("#" + "Ban Permanently", self.on_menu_ban_permanently),
             ("#" + "Unban", self.on_menu_unban),
             ("#" + "Add to Never Ban List", self.on_menu_never_ban)
         )
@@ -419,9 +420,14 @@ class UserList:
         menu.toggle_user_items()
 
         plugin = self.plugin
+        menu.actions["Ban Permanently"].set_enabled(
+            not all(plugin.is_permanently_banned(name) for name in self.menu_users))
         menu.actions["Unban"].set_enabled(any(plugin.is_banned_by_plugin(name) for name in self.menu_users))
         menu.actions["Add to Never Ban List"].set_enabled(
             not all(plugin.is_never_ban(name) for name in self.menu_users))
+
+    def on_menu_ban_permanently(self, *_args):
+        self.plugin.ban_permanently(self.menu_users)
 
     def on_menu_unban(self, *_args):
         self.plugin.unban_users(self.menu_users, self.plugin.settings["never_ban_removed"])
@@ -700,7 +706,7 @@ class SettingsForm:
     """Settings being edited, in the settings dialog or in the main window tab. The plugin keeps
     running meanwhile, so the lists it changes by itself are kept up to date."""
 
-    LIVE_LISTS = ("detected_leechers", "never_ban")
+    LIVE_LISTS = ("detected_leechers", "never_ban", "permanent_bans")
 
     def __init__(self, plugin, dialog):
         self.plugin = plugin
@@ -1031,6 +1037,7 @@ class Plugin(BasePlugin):
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
                        "leech_repeat_lengths", "forget_days")),
         ("Never ban", ("never_ban", "never_ban_removed")),
+        ("Permanent bans", ("permanent_bans",)),
         ("Message", ("send_message_to_leechers", "open_private_chat", "message")),
         ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
                                "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
@@ -1092,6 +1099,7 @@ class Plugin(BasePlugin):
             "forget_days": 90,
             "never_ban": [],
             "never_ban_removed": False,
+            "permanent_bans": [],
 
             # Minimum speed check
             "speed_ban": False,
@@ -1171,6 +1179,11 @@ class Plugin(BasePlugin):
             "never_ban_removed": {
                 "description": "Add users to this list when you remove them from the detected leechers list",
                 "type": "bool"
+            },
+            "permanent_bans": {
+                "description": "Ban these users permanently. No timer, and sharing enough doesn't unban them. "
+                               "Only Unban, or the Never ban list, lifts the ban.",
+                "type": "list string"
             },
             "save_requests": {
                 "description": "Show which files detected users tried to download",
@@ -1491,11 +1504,88 @@ class Plugin(BasePlugin):
     def add_never_ban(self, users):
         added = [user for user in dict.fromkeys(users) if not self.is_never_ban(user)]
         self.settings["never_ban"].extend(added)
+        self.remove_permanent_bans(users)
 
         # Lifts their bans
         self.process_never_ban()
         self.refresh_views(force=True)
         return added
+
+    # Permanent bans #
+
+    PERMANENT_REASON = "Banned permanently by hand"
+
+    def is_permanently_banned(self, user):
+        return any(user == entry.strip() for entry in self.settings["permanent_bans"])
+
+    def remove_permanent_bans(self, users):
+        users = set(users)
+        self.settings["permanent_bans"][:] = [
+            entry for entry in self.settings["permanent_bans"] if entry.strip() not in users]
+
+    def ban_permanently(self, users):
+        """Ban by hand with no timer. Unlike detected leechers, they stay banned when they
+        start sharing enough. Unban, or adding them to the Never ban list, lets them back."""
+
+        users = list(dict.fromkeys(users))
+
+        # Asking for a ban overrides an earlier Never ban
+        self.settings["never_ban"][:] = [entry for entry in self.settings["never_ban"]
+                                         if entry.strip() not in users]
+
+        for user in users:
+            if not self.is_permanently_banned(user):
+                self.settings["permanent_bans"].append(user)
+
+        self.process_permanent_bans()
+        self.refresh_views(force=True)
+
+    def process_permanent_bans(self):
+        """Ban users on the permanent ban list who aren't banned permanently yet, including
+        users added in the settings and users whose ban had a timer."""
+
+        for entry in list(self.settings["permanent_bans"]):
+            user = entry.strip()
+
+            if not user or self.is_never_ban(user):
+                continue
+
+            record = self.database.get(user, "leecher")
+
+            if record is not None and record["active"] and record["expires_at"] is None:
+                continue
+
+            self.apply_permanent_ban(user, record)
+
+    def apply_permanent_ban(self, user, record):
+        network_filter = self.core.network_filter
+        network_filter.ban_user(user)
+        actions = ["banned"]
+
+        if self.settings["ignore_leechers"]:
+            network_filter.ignore_user(user)
+            actions.append("ignored")
+
+        if self.settings["ban_block_ip"]:
+            network_filter.ban_user_ip(user)
+            actions.append("IP blocked")
+
+        self.probed_users[user] = "processed_leecher"
+        self.pattern_flagged.pop(user, None)
+
+        if user not in self.settings["detected_leechers"]:
+            self.settings["detected_leechers"].append(user)
+
+        self.known_leechers.add(user)
+
+        was_active = record is not None and record["active"]
+        offences = record["offences"] if record is not None else 0
+
+        # Turning a timed ban into a permanent one isn't a new offence
+        self.database.save(user, "leecher", self.PERMANENT_REASON, offences if was_active else offences + 1, None)
+        self.database.add_event(user, "leecher", "caught", self.PERMANENT_REASON)
+
+        self.log("%s: %s. Action: %s.", (self.PERMANENT_REASON, user, ", ".join(actions)))
 
     @staticmethod
     def format_time(timestamp):
@@ -1620,7 +1710,8 @@ class Plugin(BasePlugin):
             return "Not banned"
 
         if expires_at is None:
-            return "Permanently banned"
+            return "Permanently banned (by hand)" if self.is_permanently_banned(record["user"]) else \
+                "Permanently banned"
 
         if not self.settings["leech_unban" if record["category"] == "leecher" else "speed_unban"]:
             return "Paused (ban timer is off)"
@@ -1661,6 +1752,8 @@ class Plugin(BasePlugin):
     def unban_users(self, users, add_to_never_ban=False):
         """Lift every ban/ignore this plugin made for these users. Like removing them from
         the detected leechers list, they are left alone for the rest of the session."""
+
+        self.remove_permanent_bans(users)
 
         for user in users:
             # Removed by the plugin itself, not by hand
@@ -1704,6 +1797,7 @@ class Plugin(BasePlugin):
 
     EXPORTED_LISTS = (
         ("never_ban", "Never ban"),
+        ("permanent_bans", "permanent bans"),
         ("bot_username_prefixes", "bot names"),
         ("bot_username_patterns", "bot name patterns"),
         ("sus_custom_patterns", "suspicious share patterns"),
@@ -2064,6 +2158,7 @@ class Plugin(BasePlugin):
             self.update_main_tab()
             self.sync_detected_leechers()
             self.process_never_ban()
+            self.process_permanent_bans()
             self.process_leech_unbans()
             self.refresh_views()
             self.process_unbans()
@@ -2081,6 +2176,9 @@ class Plugin(BasePlugin):
 
         removed = self.known_leechers - current
         self.known_leechers = current
+
+        if removed:
+            self.remove_permanent_bans(removed)
 
         for user in removed:
             # Don't punish the user again this session
@@ -2414,6 +2512,11 @@ class Plugin(BasePlugin):
 
         if self.is_never_ban(user):
             self.probed_users.pop(user, None)
+            return
+
+        if self.is_permanently_banned(user):
+            # Banned by hand, so sharing enough doesn't unban them
+            self.probed_users[user] = "processed_leecher"
             return
 
         if state == "requesting_shares" and source != "peer":
