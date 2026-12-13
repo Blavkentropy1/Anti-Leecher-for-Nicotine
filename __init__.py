@@ -376,6 +376,24 @@ class UserList:
         more = " (+%d more)" % (len(paths) - 1) if len(paths) > 1 else ""
         return "Wanted: %s%s" % (self.plugin.short_path(paths[0]), more)
 
+    # Filters #
+
+    @staticmethod
+    def create_combo(box, label, items, active_id, callback):
+        from gi.repository import Gtk
+
+        combo = Gtk.ComboBoxText(visible=True)
+
+        for item_id, item_label in items:
+            combo.append(item_id, item_label)
+
+        combo.set_active_id(active_id)
+        combo.connect("changed", callback)
+
+        add(box, Gtk.Label(label=label, visible=True))
+        add(box, combo)
+        return combo
+
     # Right-click menu #
 
     def create_menu(self):
@@ -480,39 +498,22 @@ class BanListView(UserList):
             self.radios[ban_filter] = radio
             add(filter_box, radio)
 
-        add(filter_box, Gtk.Box(hexpand=True, visible=True))
-
+        combo_box = Gtk.Box(spacing=12, visible=True)
         self.ban_number_combo = self.create_combo(
-            filter_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
+            combo_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
             str(self.ban_number), self.on_ban_number)
         self.sort_combo = self.create_combo(
-            filter_box, "Sort by:", plugin.BAN_SORT_ORDERS, self.sort_order, self.on_sort_order)
+            combo_box, "Sort by:", plugin.BAN_SORT_ORDERS, self.sort_order, self.on_sort_order)
 
         frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
         add(frame_box, self.scrolled_window)
         add(frame_box, buttons)
 
-        for widget in (self.heading, self.summary, self.search_entry, filter_box,
+        for widget in (self.heading, self.summary, self.search_entry, filter_box, combo_box,
                        Gtk.Frame(child=frame_box, visible=True)):
             add(self.widget, widget)
 
         self.refresh(force=True)
-
-    @staticmethod
-    def create_combo(box, label, items, active_id, callback):
-        from gi.repository import Gtk
-
-        combo = Gtk.ComboBoxText(visible=True)
-
-        for item_id, item_label in items:
-            combo.append(item_id, item_label)
-
-        combo.set_active_id(active_id)
-        combo.connect("changed", callback)
-
-        add(box, Gtk.Label(label=label, visible=True))
-        add(box, combo)
-        return combo
 
     def on_ban_number(self, combo):
         self.ban_number = int(combo.get_active_id() or 0)
@@ -689,14 +690,100 @@ class HistoryView(UserList):
 
         super().__init__(plugin, parent, application)
 
-        self.loaded = None      # (database changes, search text, files shown) the rows are from
+        self.loaded = None      # (database changes, search text, files shown, filters) the rows are from
+        self.status_filter = "all"
+        self.ban_number = 0     # 0: any, otherwise caught once, twice… (the last choice includes more)
+        self.sort_order = "recent"
         self.search_entry.set_placeholder_text("Search names, reasons or files…")
 
-        for widget in (self.heading, self.summary, self.search_entry,
+        filter_box = Gtk.Box(spacing=18, visible=True)
+        radio_class = Gtk.CheckButton if Gtk.get_major_version() >= 4 else Gtk.RadioButton
+        self.radios = {}
+
+        for status_filter, label in plugin.HISTORY_FILTERS:
+            radio = radio_class(group=next(iter(self.radios.values()), None), label=label, visible=True)
+            radio.set_active(status_filter == self.status_filter)
+            radio.connect("toggled", self.on_status_filter, status_filter)
+            self.radios[status_filter] = radio
+            add(filter_box, radio)
+
+        combo_box = Gtk.Box(spacing=12, visible=True)
+        self.create_combo(
+            combo_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
+            str(self.ban_number), self.on_ban_number)
+        self.create_combo(combo_box, "Sort by:", plugin.HISTORY_SORT_ORDERS, self.sort_order, self.on_sort_order)
+
+        for widget in (self.heading, self.summary, self.search_entry, filter_box, combo_box,
                        Gtk.Frame(child=self.scrolled_window, visible=True)):
             add(self.widget, widget)
 
         self.refresh(force=True)
+
+    def on_status_filter(self, button, status_filter):
+        # Also called for the button that was turned off
+        if button.get_active():
+            self.status_filter = status_filter
+            self.refresh(force=True)
+
+    def on_ban_number(self, combo):
+        self.ban_number = int(combo.get_active_id() or 0)
+        self.refresh(force=True)
+
+    def on_sort_order(self, combo):
+        self.sort_order = combo.get_active_id() or "recent"
+        self.refresh(force=True)
+
+    def get_status(self, record):
+        """timed or permanent while banned now, otherwise unbanned."""
+
+        if record["active"] and self.plugin.is_punished(record["user"]):
+            return "permanent" if record["expires_at"] is None else "timed"
+
+        return "unbanned"
+
+    def matches_ban_number(self, record):
+        if not self.ban_number:
+            return True
+
+        # Offences go back to 0 when a ban ends, so count how often they were caught
+        times = max(record["times"], 1)
+        last = self.plugin.BAN_NUMBERS[-1][0]
+        return times >= last if self.ban_number == last else times == self.ban_number
+
+    def sort_records(self, records, statuses):
+        """Sorts are stable, so ties stay in order of latest activity."""
+
+        order = self.sort_order
+        never = float("inf")
+
+        def status(record):
+            return statuses[record["user"], record["category"]]
+
+        def unbanned_at(record):
+            return record["unbanned_at"] or record["ended_at"]
+
+        if order == "unban":
+            # Banned users first, soonest unban first, permanent bans after the timers
+            key = lambda record: (status(record) == "unbanned", record["expires_at"] or never)
+        elif order == "most_left":
+            key = lambda record: (status(record) == "unbanned", -(record["expires_at"] or never))
+        elif order == "newest":
+            key = lambda record: (not record["last_caught"], -(record["last_caught"] or 0))
+        elif order == "oldest":
+            key = lambda record: (not record["last_caught"], record["last_caught"] or 0)
+        elif order == "unbanned":
+            # Users who are banned now last
+            key = lambda record: (status(record) != "unbanned" or not unbanned_at(record),
+                                  -(unbanned_at(record) or 0))
+        elif order == "most_bans":
+            key = lambda record: -record["times"]
+        elif order == "name":
+            key = lambda record: record["user"].casefold()
+        else:
+            # Latest activity, as the database returns them
+            return records
+
+        return sorted(records, key=key)
 
     def refresh(self, force=False):
         plugin = self.plugin
@@ -707,7 +794,7 @@ class HistoryView(UserList):
 
         search = self.get_search_text()
         show_files = plugin.settings["save_requests"]
-        state = (database.changes, search, show_files)
+        state = (database.changes, search, show_files, self.status_filter, self.ban_number, self.sort_order)
 
         if state == self.loaded:
             return
@@ -719,6 +806,18 @@ class HistoryView(UserList):
 
         self.heading.set_markup("<big><b>%d</b></big> users in history" % len(users))
 
+        statuses = {(record["user"], record["category"]): self.get_status(record) for record in records}
+
+        for status_filter, label in plugin.HISTORY_FILTERS:
+            count = sum(1 for status in statuses.values() if status_filter in ("all", status))
+            self.radios[status_filter].set_label("%s (%d)" % (label, count))
+
+        if self.status_filter != "all":
+            records = [record for record in records
+                       if statuses[record["user"], record["category"]] == self.status_filter]
+
+        records = [record for record in records if self.matches_ban_number(record)]
+
         if search:
             records = [record for record in records
                        if self.matches(search, (record["user"], record["reason"], record["unban_reason"],
@@ -728,8 +827,10 @@ class HistoryView(UserList):
         summary = ("Users are forgotten %d days after their last ban ended." % days if days
                    else "Users are never forgotten.")
 
+        records = self.sort_records(records, statuses)
+
         if len(records) > self.MAX_LISTED:
-            summary += " Showing the %d most recent." % self.MAX_LISTED
+            summary += " Showing the first %d." % self.MAX_LISTED
             records = records[:self.MAX_LISTED]
 
         self.summary.set_label(summary)
@@ -981,6 +1082,8 @@ class MainTab:
     def load(self):
         """Show the current settings."""
 
+        from gi.repository import Gtk
+
         plugin = self.plugin
         page_title = None
 
@@ -995,10 +1098,25 @@ class MainTab:
         form = SettingsForm(plugin, self.dialog)
         plugin.build_settings_menu(form, self.window, plugin.TAB_PAGES, scrolled=True)
 
+        # Undo and Apply go under the page instead of under the side menu, so the side menu
+        # keeps the same height when they are hidden on the detected users and history pages
+        layout = form.layout
+        page_area = list(layout)[-1]
+        layout.remove(page_area)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True, visible=True)
+        add(column, page_area)
+
+        self.action_bar.get_parent().remove(self.action_bar)
+        self.action_bar.set_margin_start(0)
+        self.action_bar.set_margin_end(0)
+        self.action_bar.set_margin_bottom(0)
+        add(column, self.action_bar)
+        add(layout, column)
+
         for child in list(self.content):
             self.content.remove(child)
 
-        add(self.content, form.layout)
+        add(self.content, layout)
         self.form = form
 
         if page_title:
@@ -1112,6 +1230,26 @@ class Plugin(BasePlugin):
         ("most_left", "Most time left"),
         ("newest", "Newest ban"),
         ("oldest", "Oldest ban"),
+        ("most_bans", "Most bans"),
+        ("name", "Name"),
+    )
+
+    # Filter on the history page: name, label
+    HISTORY_FILTERS = (
+        ("all", "All"),
+        ("timed", "Timer"),
+        ("permanent", "Permanent"),
+        ("unbanned", "Unbanned"),
+    )
+
+    # Sort orders on the history page
+    HISTORY_SORT_ORDERS = (
+        ("recent", "Latest activity"),
+        ("unban", "Unban soonest"),
+        ("most_left", "Most time left"),
+        ("newest", "Newest ban"),
+        ("oldest", "Oldest ban"),
+        ("unbanned", "Recently unbanned"),
         ("most_bans", "Most bans"),
         ("name", "Name"),
     )
