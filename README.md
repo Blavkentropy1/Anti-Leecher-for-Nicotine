@@ -13,7 +13,7 @@ When someone queues a download from you, it checks how much they share. If it's 
   - **Divisible by 25 (optional).** File and folder counts both divisible by 25, like `150/25` or `1000/100`.
   - **More folders than files (optional).**
 - **Ban circumvention (optional).** Bots that tweak their counts right after being flagged (e.g. +1 file) to look legit stay banned.
-- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`) or matches a pattern you add, plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
+- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`), plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
 - **Minimum download speed (optional).** Ban, ignore or message users who download from you too slowly. Can be limited to users with enough queued downloads, can skip buddies, and can lift the ban after a set time.
 - **0-file users get a second look.** SoulseekQt only reports share counts to the server once at startup, so users who show 0 files are double-checked by asking their client directly before anything happens.
 - **Auto-unban.** If a detected leecher starts sharing enough, they're unbanned and unignored automatically. Bans you made by hand are never touched.
@@ -30,6 +30,7 @@ All the optional detectors, timed bans and the speed check start **off**, so not
 
 Because this is **Soulseek, not Soul-take**.
 If you're here just to download and not contribute, go use Spotify or rip YouTube.
+
 
 ## Installation
 
@@ -161,7 +162,7 @@ With a ban length of 6 hours and the default `24h, 7d, permanent`:
 | 3rd time | 7 days |
 | 4th time | Permanent |
 
-The count goes back to zero when the user shares enough, when you unban them, when you add them to the never ban list, or when they're forgotten after the number of days set above. New lengths apply from the next ban, not to timers already running.
+The count goes back to zero when the user shares enough, when you unban them, when you add them to the never ban list, or when they haven't been banned for 90 days. New lengths apply from the next ban, not to timers already running.
 
 ### Never ban
 
