@@ -113,7 +113,9 @@ class BanDatabase:
     def get_active(self, category=None):
         """Active records, soonest unban first and permanent bans last."""
         return self.connection.execute(
-            "SELECT * FROM bans WHERE active AND (? IS NULL OR category = ?) "
+            "SELECT bans.*, (SELECT MAX(time) FROM events e WHERE e.user = bans.user "
+            "AND e.category = bans.category AND e.event = 'caught') AS banned_at "
+            "FROM bans WHERE active AND (? IS NULL OR category = ?) "
             "ORDER BY expires_at IS NULL, expires_at, user", (category, category)).fetchall()
 
     def get_expired(self, category, now):
@@ -446,6 +448,8 @@ class BanListView(UserList):
         super().__init__(plugin, parent, application)
 
         self.ban_filter = "all"
+        self.ban_number = 0     # 0: any, otherwise 1st, 2nd… ban (the last choice includes higher ones)
+        self.sort_order = "unban"
         self.requests = None    # (database version, {user: [path, ...]})
         self.search_entry.set_placeholder_text("Search names, reasons or files…")
 
@@ -476,6 +480,14 @@ class BanListView(UserList):
             self.radios[ban_filter] = radio
             add(filter_box, radio)
 
+        add(filter_box, Gtk.Box(hexpand=True, visible=True))
+
+        self.ban_number_combo = self.create_combo(
+            filter_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
+            str(self.ban_number), self.on_ban_number)
+        self.sort_combo = self.create_combo(
+            filter_box, "Sort by:", plugin.BAN_SORT_ORDERS, self.sort_order, self.on_sort_order)
+
         frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
         add(frame_box, self.scrolled_window)
         add(frame_box, buttons)
@@ -485,6 +497,62 @@ class BanListView(UserList):
             add(self.widget, widget)
 
         self.refresh(force=True)
+
+    @staticmethod
+    def create_combo(box, label, items, active_id, callback):
+        from gi.repository import Gtk
+
+        combo = Gtk.ComboBoxText(visible=True)
+
+        for item_id, item_label in items:
+            combo.append(item_id, item_label)
+
+        combo.set_active_id(active_id)
+        combo.connect("changed", callback)
+
+        add(box, Gtk.Label(label=label, visible=True))
+        add(box, combo)
+        return combo
+
+    def on_ban_number(self, combo):
+        self.ban_number = int(combo.get_active_id() or 0)
+        self.refresh(force=True)
+
+    def on_sort_order(self, combo):
+        self.sort_order = combo.get_active_id() or "unban"
+        self.refresh(force=True)
+
+    def get_filtered_records(self, all_records):
+        """Records that match the Timer/Permanent filter and the ban number, before the search."""
+
+        records = self.plugin.filter_bans(all_records, self.ban_filter)
+
+        if self.ban_number:
+            last = self.plugin.BAN_NUMBERS[-1][0]
+            records = [record for record in records
+                       if (max(record["offences"], 1) >= last if self.ban_number == last
+                           else max(record["offences"], 1) == self.ban_number)]
+
+        return records
+
+    def sort_records(self, records):
+        order = self.sort_order
+        never = float("inf")
+
+        if order == "newest":
+            return sorted(records, key=lambda record: -(record["banned_at"] or -never))
+        if order == "oldest":
+            return sorted(records, key=lambda record: record["banned_at"] or never)
+        if order == "most_left":
+            # Permanent bans first, then the longest wait
+            return sorted(records, key=lambda record: -(record["expires_at"] or never))
+        if order == "most_bans":
+            return sorted(records, key=lambda record: (-record["offences"], record["user"].casefold()))
+        if order == "name":
+            return sorted(records, key=lambda record: record["user"].casefold())
+
+        # Soonest unban first, permanent bans last, as the database returns them
+        return records
 
     def on_ban_filter(self, button, ban_filter):
         # Also called for the button that was turned off
@@ -500,13 +568,15 @@ class BanListView(UserList):
         from pynicotine.gtkgui.widgets.dialogs import OptionDialog
 
         plugin = self.plugin
-        users = {record["user"] for record in plugin.filter_bans(plugin.database.get_active(), self.ban_filter)}
+        users = {record["user"] for record in self.get_filtered_records(plugin.database.get_active())}
         message = "Unban all %d users banned by this plugin, and clear the detected leechers list?"
 
         if self.get_search_text():
             # Only the users that are shown
             users = {key[0] for key in self.keys or ()}
             message = "Unban the %d users that match the search?"
+        elif self.ban_number:
+            message = "Unban the %d users shown?"
         elif self.ban_filter == "all":
             users.update(plugin.settings["detected_leechers"])
         elif self.ban_filter == "timed":
@@ -540,7 +610,7 @@ class BanListView(UserList):
             return
 
         all_records = plugin.database.get_active()
-        records = plugin.filter_bans(all_records, self.ban_filter)
+        records = self.get_filtered_records(all_records)
         version = plugin.requests_version
 
         self.heading.set_markup(
@@ -568,8 +638,11 @@ class BanListView(UserList):
         if search:
             records = [record for record in records
                        if self.matches(search, (record["user"], record["reason"], *requests.get(record["user"], ())))]
+
+        if search or self.ban_number:
             self.unban_all.set_label("Unban All Shown…")
 
+        records = self.sort_records(records)
         self.unban_all.set_sensitive(bool(records))
 
         if len(records) > plugin.MAX_LISTED_BANS:
@@ -578,7 +651,7 @@ class BanListView(UserList):
 
         self.summary.set_label(summary_text)
         keys = [(record["user"], record["category"], record["reason"], record["offences"],
-                 tuple(requests.get(record["user"], ()))) for record in records]
+                 tuple(requests.get(record["user"], ())), record["banned_at"]) for record in records]
 
         if keys != self.keys:
             self.update_rows(keys)
@@ -588,10 +661,13 @@ class BanListView(UserList):
 
     def create_row(self, key):
         plugin = self.plugin
-        user, _category, reason, offences, paths = key
+        user, _category, reason, offences, paths, banned_at = key
 
         if offences > 1:
             reason = "%s ban · %s" % (plugin.ordinal(offences), reason)
+
+        if banned_at:
+            reason = "%s · caught %s" % (reason, plugin.format_time(banned_at))
 
         tooltip = None
 
@@ -1025,6 +1101,19 @@ class Plugin(BasePlugin):
         ("all", "All", "Unban All…"),
         ("timed", "Timer", "Unban All With Timer…"),
         ("permanent", "Permanent", "Unban All Permanent…"),
+    )
+
+    # Ban number filter on the detected users page. The last one includes higher numbers.
+    BAN_NUMBERS = ((0, "Any"), (1, "1st"), (2, "2nd"), (3, "3rd"), (4, "4th or more"))
+
+    # Sort orders on the detected users page
+    BAN_SORT_ORDERS = (
+        ("unban", "Unban soonest"),
+        ("most_left", "Most time left"),
+        ("newest", "Newest ban"),
+        ("oldest", "Oldest ban"),
+        ("most_bans", "Most bans"),
+        ("name", "Name"),
     )
 
     DATABASE_NAME = "anti_leecher.db"
