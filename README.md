@@ -56,7 +56,7 @@ The plugin adds an **Anti-Leecher** tab to the main window. Drag it to wherever 
 
 ### Detected users
 
-![Detected users page](screenshots/detected-users.png)
+<img width="1100" height="700" alt="detected-users" src="https://github.com/user-attachments/assets/81b30798-8e0e-42f8-94c1-3f4459bbcde9" />
 
 Everyone the plugin has banned right now, with the reason, how many times they've been caught, the files they wanted, and when they'll be unbanned. The countdowns update live.
 
@@ -74,7 +74,8 @@ Selecting works like other apps: **click** selects one user, **Shift-click** sel
 
 ### History
 
-![History page](screenshots/history.png)
+<img width="1100" height="700" alt="history" src="https://github.com/user-attachments/assets/6dcf4f20-39bd-44ad-97e3-9c2524dc939e" />
+
 
 Everyone in the plugin's database, most recent first: whether they're a leecher or a slow user, how often they were caught and why, whether they're still banned, and when and why they were unbanned (timer ran out, unbanned by hand, started sharing, never ban list). **Hover** over a user for their full timeline and file list.
 
@@ -124,7 +125,8 @@ If a Nicotine+ update ever breaks the menu, the settings fall back to one long l
 
 ### General
 
-![General page](screenshots/general.png)
+<img width="1100" height="700" alt="general" src="https://github.com/user-attachments/assets/a9dad129-9752-4f61-9cbb-88b274918169" />
+
 
 | Setting | What it does |
 |---|---|
@@ -139,7 +141,8 @@ If a Nicotine+ update ever breaks the menu, the settings fall back to one long l
 
 ### Ban timer
 
-![Ban timer page](screenshots/ban-timer.png)
+<img width="1100" height="700" alt="ban-timer" src="https://github.com/user-attachments/assets/08364088-91fa-41f8-91e1-a13f8ad71c7a" />
+
 
 | Setting | What it does |
 |---|---|
@@ -177,7 +180,8 @@ The count goes back to zero when the user shares enough, when you unban them, wh
 
 ### Suspicious shares
 
-![Suspicious shares page](screenshots/suspicious-shares.png)
+<img width="1100" height="700" alt="suspicious-shares" src="https://github.com/user-attachments/assets/5e12fd21-80c6-4978-96a0-450c978ecd34" />
+
 
 | Setting | What it does |
 |---|---|
@@ -191,7 +195,7 @@ The count goes back to zero when the user shares enough, when you unban them, wh
 
 ### Bots
 
-![Bots page](screenshots/bots.png)
+<img width="1100" height="700" alt="bots" src="https://github.com/user-attachments/assets/f85394bb-002b-4472-969f-e8886a53439b" />
 
 | Setting | What it does |
 |---|---|
@@ -205,7 +209,7 @@ Suspicious users and bots are handled with the same actions as leechers (ban, ig
 
 ### Slow users
 
-![Slow users page](screenshots/slow-users.png)
+<img width="1100" height="700" alt="slow-users" src="https://github.com/user-attachments/assets/d737c7c9-cc9a-4918-ad44-7aa89ab40c8a" />
 
 | Setting | What it does |
 |---|---|
