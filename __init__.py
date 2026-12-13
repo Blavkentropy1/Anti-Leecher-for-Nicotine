@@ -22,12 +22,15 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
 import time
+
+from collections import OrderedDict, deque
 
 from pynicotine.config import config
 from pynicotine.events import events
@@ -71,11 +74,20 @@ class BanDatabase:
             users INTEGER NOT NULL,
             PRIMARY KEY (event, category)
         );
+        CREATE TABLE IF NOT EXISTS requests (
+            user TEXT NOT NULL,
+            path TEXT NOT NULL,
+            time REAL NOT NULL,
+            PRIMARY KEY (user, path)
+        );
         CREATE INDEX IF NOT EXISTS events_by_type ON events (event, category, time);
         PRAGMA user_version = 1;
     """
 
+    MAX_REQUESTS = 50  # files remembered per user
+
     def __init__(self, path):
+        self.changes = 0   # counts writes, so lists know when to reload
         self.connection = sqlite3.connect(path, isolation_level=None, timeout=2)
 
         try:
@@ -109,12 +121,14 @@ class BanDatabase:
             "SELECT * FROM bans WHERE active AND category = ? AND expires_at <= ?", (category, now)).fetchall()
 
     def save(self, user, category, reason, offences, expires_at, banned=True, ignored=True):
+        self.changes += 1
         self.connection.execute(
             "INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
             (user, category, reason, offences, expires_at, bool(banned), bool(ignored)))
         self.connection.execute("DELETE FROM ended WHERE user = ? AND category = ?", (user, category))
 
     def deactivate(self, user, category):
+        self.changes += 1
         changed = self.connection.execute(
             "UPDATE bans SET active = 0 WHERE user = ? AND category = ? AND active", (user, category)).rowcount
 
@@ -127,6 +141,7 @@ class BanDatabase:
 
         now = time.time()
         execute = self.connection.execute
+        self.changes += 1
         execute("BEGIN IMMEDIATE")
 
         try:
@@ -148,6 +163,9 @@ class BanDatabase:
                 for table in ("events", "ended", "bans"):
                     execute("DELETE FROM %s WHERE user = ? AND category = ?" % table, (user, category))
 
+            # Files of users who are no longer in the database at all
+            execute("DELETE FROM requests WHERE user NOT IN (SELECT user FROM bans)")
+
             execute("COMMIT")
         except sqlite3.Error:
             execute("ROLLBACK")
@@ -159,11 +177,74 @@ class BanDatabase:
 
         return len(old)
 
+    def add_requests(self, user, requests):
+        """Remember which files a caught user wanted. Keeps the most recent ones."""
+        self.changes += 1
+
+        execute = self.connection.execute
+        execute("BEGIN")
+
+        try:
+            for when, path in requests:
+                execute("INSERT OR REPLACE INTO requests VALUES (?, ?, ?)", (user, path, when))
+
+            execute(
+                "DELETE FROM requests WHERE user = ? AND path NOT IN "
+                "(SELECT path FROM requests WHERE user = ? ORDER BY time DESC LIMIT ?)",
+                (user, user, self.MAX_REQUESTS))
+            execute("COMMIT")
+        except sqlite3.Error:
+            execute("ROLLBACK")
+            raise
+
+    def get_requests(self, users):
+        """{user: [path, ...]}, most recent first."""
+
+        found = {}
+        users = list(users)
+
+        # In batches, SQLite limits the number of values in one query
+        for start in range(0, len(users), 500):
+            batch = users[start:start + 500]
+
+            for row in self.connection.execute(
+                    "SELECT user, path FROM requests WHERE user IN (%s) ORDER BY time DESC, path"
+                    % ", ".join("?" * len(batch)), batch):
+                found.setdefault(row["user"], []).append(row["path"])
+
+        return found
+
+    def get_history(self):
+        """Every user in the database, most recent activity first."""
+
+        return self.connection.execute("""
+            SELECT bans.*,
+                (SELECT COUNT(*) FROM events e
+                 WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'caught') AS times,
+                (SELECT MAX(time) FROM events e
+                 WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'caught') AS last_caught,
+                (SELECT time FROM events e
+                 WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'unbanned'
+                 ORDER BY time DESC, rowid DESC LIMIT 1) AS unbanned_at,
+                (SELECT reason FROM events e
+                 WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'unbanned'
+                 ORDER BY time DESC, rowid DESC LIMIT 1) AS unban_reason,
+                ended.time AS ended_at
+            FROM bans LEFT JOIN ended USING (user, category)
+            ORDER BY MAX(COALESCE(last_caught, 0), COALESCE(ended_at, 0)) DESC, user
+        """).fetchall()
+
+    def get_events(self, user, limit=20):
+        return self.connection.execute(
+            "SELECT * FROM events WHERE user = ? ORDER BY time DESC, rowid DESC LIMIT ?", (user, limit)).fetchall()
+
     def reset_offences(self, user, category):
+        self.changes += 1
         self.connection.execute(
             "UPDATE bans SET offences = 0 WHERE user = ? AND category = ?", (user, category))
 
     def add_event(self, user, category, event, reason="", when=None):
+        self.changes += 1
         self.connection.execute(
             "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
             (time.time() if when is None else when, user, category, event, reason))
@@ -179,6 +260,734 @@ class BanDatabase:
             count += removed[0] if removed else 0
 
         return count
+
+
+def add(box, widget):
+    # GTK 4 / GTK 3
+    (box.append if hasattr(box, "append") else box.add)(widget)
+
+
+class UserList:
+    """List of users with a search box, Ctrl/Shift selection and Nicotine+'s user menu
+    on right-click. Rows are only added and removed when something changes, so the
+    selection and keyboard focus are kept."""
+
+    SEARCH_TEXT = "Search…"
+
+    def __init__(self, plugin, parent, application):
+        from gi.repository import Gtk
+
+        self.plugin = plugin
+        self.parent = parent    # window that owns the questions
+        self.application = application
+        self.keys = None        # what the rows show, apart from the time
+        self.rows = {}          # key -> (list box row, extra)
+        self.popup_menu = None
+        self.menu_users = []
+
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
+        self.heading = Gtk.Label(xalign=0, wrap=True, visible=True)
+        self.summary = Gtk.Label(xalign=0, wrap=True, visible=True)
+        self.summary.get_style_context().add_class("dim-label")
+        self.search_entry = Gtk.SearchEntry(placeholder_text=self.SEARCH_TEXT, hexpand=True, visible=True)
+        self.search_entry.connect("search-changed", lambda *_args: self.refresh(force=True))
+
+        # Without single click activation, Ctrl and Shift click select several rows like elsewhere
+        self.list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, activate_on_single_click=False,
+                                    visible=True)
+        self.scrolled_window = Gtk.ScrolledWindow(
+            child=self.list_box, hexpand=True, vexpand=True, min_content_height=125,
+            hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True
+        )
+
+        try:
+            self.create_menu()
+        except Exception as error:
+            # The list works without it
+            plugin.log("Right-click menu isn't available: %s", error)
+
+    # Search #
+
+    def get_search_text(self):
+        return self.search_entry.get_text().strip().lower()
+
+    @staticmethod
+    def matches(text, fields):
+        return not text or any(text in (field or "").lower() for field in fields)
+
+    # Rows #
+
+    def get_selected_users(self):
+        return list(dict.fromkeys(self.keys[row.get_index()][0] for row in self.list_box.get_selected_rows()))
+
+    def update_rows(self, keys):
+        old_keys = self.keys or []
+        wanted = set(keys)
+        kept = [key for key in old_keys if key in wanted]
+
+        if kept != [key for key in keys if key in self.rows]:
+            # The order changed, start over
+            for row, _extra in self.rows.values():
+                self.list_box.remove(row)
+
+            self.rows.clear()
+
+        for key in old_keys:
+            if key not in wanted and key in self.rows:
+                self.list_box.remove(self.rows.pop(key)[0])
+
+        for index, key in enumerate(keys):
+            if key not in self.rows:
+                self.rows[key] = self.create_row(key)
+                self.list_box.insert(self.rows[key][0], index)
+
+        self.keys = keys
+
+    def build_row(self, user, lines, tooltip=None, status_text=None):
+        """Row with the name, dimmed lines below it and an optional status on the right."""
+
+        from gi.repository import Gtk, Pango
+
+        box = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10, visible=True)
+        details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, visible=True)
+        add(details, Gtk.Label(label=user, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True))
+
+        for line in lines:
+            if line:
+                label = Gtk.Label(label=line, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, visible=True)
+                label.get_style_context().add_class("dim-label")
+                add(details, label)
+
+        status = Gtk.Label(label=status_text or "", xalign=1, visible=True)
+        add(box, details)
+        add(box, status)
+
+        if tooltip:
+            box.set_tooltip_text(tooltip)
+
+        return Gtk.ListBoxRow(child=box, visible=True), status
+
+    def wanted_line(self, paths):
+        if not paths:
+            return None
+
+        more = " (+%d more)" % (len(paths) - 1) if len(paths) > 1 else ""
+        return "Wanted: %s%s" % (self.plugin.short_path(paths[0]), more)
+
+    # Right-click menu #
+
+    def create_menu(self):
+        from pynicotine.gtkgui.widgets.popupmenu import UserPopupMenu
+
+        self.popup_menu = UserPopupMenu(self.application, parent=self.list_box, callback=self.on_popup_menu)
+        self.popup_menu.add_items(
+            ("", None),
+            ("#" + "Unban", self.on_menu_unban),
+            ("#" + "Add to Never Ban List", self.on_menu_never_ban)
+        )
+
+    def get_row_under_pointer(self):
+        gesture = getattr(self.popup_menu, "gesture_click", None)
+
+        if gesture is not None:
+            found, _pos_x, pos_y = gesture.get_point(None)
+
+            if found:
+                return self.list_box.get_row_at_y(int(pos_y))
+
+        # Opened with the keyboard
+        focused = self.list_box.get_focus_child()
+        return focused if focused is not None else next(iter(self.list_box.get_selected_rows()), None)
+
+    def on_popup_menu(self, menu, _widget):
+        row = self.get_row_under_pointer()
+
+        if row is None or self.keys is None or row.get_index() >= len(self.keys):
+            menu.set_user(None)
+            self.menu_users = []
+            return
+
+        if not row.is_selected():
+            # Like file managers: right-clicking outside the selection selects only that row
+            self.list_box.unselect_all()
+            self.list_box.select_row(row)
+
+        user = self.keys[row.get_index()][0]
+        self.menu_users = self.get_selected_users() or [user]
+
+        menu.set_user(user)
+        menu.toggle_user_items()
+
+        plugin = self.plugin
+        menu.actions["Unban"].set_enabled(any(plugin.is_banned_by_plugin(name) for name in self.menu_users))
+        menu.actions["Add to Never Ban List"].set_enabled(
+            not all(plugin.is_never_ban(name) for name in self.menu_users))
+
+    def on_menu_unban(self, *_args):
+        self.plugin.unban_users(self.menu_users, self.plugin.settings["never_ban_removed"])
+
+    def on_menu_never_ban(self, *_args):
+        self.plugin.add_never_ban(self.menu_users)
+
+
+class BanListView(UserList):
+    """Users banned by the plugin right now, with countdowns, statistics, a filter and unban
+    buttons. Shown in the main window tab and on the detected users page of the settings."""
+
+    def __init__(self, plugin, parent, application):
+        from gi.repository import Gtk
+
+        super().__init__(plugin, parent, application)
+
+        self.ban_filter = "all"
+        self.requests = None    # (database version, {user: [path, ...]})
+        self.search_entry.set_placeholder_text("Search names, reasons or files…")
+
+        self.scrolled_window.get_style_context().add_class("border-bottom")
+
+        buttons = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6, visible=True)
+        self.unban_selected = Gtk.Button(label="Unban Selected", sensitive=False, visible=True)
+        self.unban_selected.connect("clicked", self.on_unban_selected)
+        self.unban_all = Gtk.Button(label="Unban All…", visible=True)
+        self.unban_all.connect("clicked", self.on_unban_all)
+
+        for button in (self.unban_selected, self.unban_all):
+            button.get_style_context().add_class("flat")
+            add(buttons, button)
+
+        self.list_box.connect(
+            "selected-rows-changed",
+            lambda box: self.unban_selected.set_sensitive(bool(box.get_selected_rows())))
+
+        filter_box = Gtk.Box(spacing=18, visible=True)
+        radio_class = Gtk.CheckButton if Gtk.get_major_version() >= 4 else Gtk.RadioButton
+        self.radios = {}
+
+        for ban_filter, label, _unban_label in plugin.BAN_FILTERS:
+            radio = radio_class(group=next(iter(self.radios.values()), None), label=label, visible=True)
+            radio.set_active(ban_filter == self.ban_filter)
+            radio.connect("toggled", self.on_ban_filter, ban_filter)
+            self.radios[ban_filter] = radio
+            add(filter_box, radio)
+
+        frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
+        add(frame_box, self.scrolled_window)
+        add(frame_box, buttons)
+
+        for widget in (self.heading, self.summary, self.search_entry, filter_box,
+                       Gtk.Frame(child=frame_box, visible=True)):
+            add(self.widget, widget)
+
+        self.refresh(force=True)
+
+    def on_ban_filter(self, button, ban_filter):
+        # Also called for the button that was turned off
+        if button.get_active():
+            self.ban_filter = ban_filter
+            self.refresh(force=True)
+
+    def on_unban_selected(self, _button):
+        plugin = self.plugin
+        plugin.unban_users(self.get_selected_users(), plugin.settings["never_ban_removed"])
+
+    def on_unban_all(self, _button):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        plugin = self.plugin
+        users = {record["user"] for record in plugin.filter_bans(plugin.database.get_active(), self.ban_filter)}
+        message = "Unban all %d users banned by this plugin, and clear the detected leechers list?"
+
+        if self.get_search_text():
+            # Only the users that are shown
+            users = {key[0] for key in self.keys or ()}
+            message = "Unban the %d users that match the search?"
+        elif self.ban_filter == "all":
+            users.update(plugin.settings["detected_leechers"])
+        elif self.ban_filter == "timed":
+            message = "Unban the %d users whose ban has a timer? Permanent bans are kept."
+        else:
+            message = "Unban the %d permanently banned users? Bans with a timer are kept."
+
+        if not users:
+            return
+
+        OptionDialog(
+            parent=self.parent,
+            title="Unban All",
+            message=message % len(users),
+            destructive_response_id="ok",
+            callback=self.on_unban_all_response,
+            callback_data=sorted(users)
+        ).present()
+
+    def on_unban_all_response(self, _dialog, _response_id, users):
+        # The plugin may have been turned off while the question was open
+        if self.plugin.database is not None:
+            self.plugin.unban_users(users)
+
+    def refresh(self, force=False):
+        """Update the countdowns while the list is on screen."""
+
+        plugin = self.plugin
+
+        if plugin.database is None or (not force and not self.list_box.get_mapped()):
+            return
+
+        all_records = plugin.database.get_active()
+        records = plugin.filter_bans(all_records, self.ban_filter)
+        version = plugin.requests_version
+
+        self.heading.set_markup(
+            "<big><b>%d</b></big> banned now    <big><b>%d</b></big> caught in total" % (
+                len(all_records), plugin.database.count_users("caught", "leecher")
+                + plugin.database.count_users("caught", "slow")))
+        summary_text = plugin.format_statistics()
+
+        for ban_filter, label, unban_label in plugin.BAN_FILTERS:
+            self.radios[ban_filter].set_label(
+                "%s (%d)" % (label, len(plugin.filter_bans(all_records, ban_filter))))
+
+            if ban_filter == self.ban_filter:
+                self.unban_all.set_label(unban_label)
+
+        if not plugin.settings["save_requests"]:
+            self.requests = (None, {})
+
+        elif self.requests is None or self.requests[0] != version:
+            self.requests = (version, plugin.database.get_requests({record["user"] for record in all_records}))
+
+        requests = self.requests[1]
+        search = self.get_search_text()
+
+        if search:
+            records = [record for record in records
+                       if self.matches(search, (record["user"], record["reason"], *requests.get(record["user"], ())))]
+            self.unban_all.set_label("Unban All Shown…")
+
+        self.unban_all.set_sensitive(bool(records))
+
+        if len(records) > plugin.MAX_LISTED_BANS:
+            summary_text += " Showing the first %d." % plugin.MAX_LISTED_BANS
+            records = records[:plugin.MAX_LISTED_BANS]
+
+        self.summary.set_label(summary_text)
+        keys = [(record["user"], record["category"], record["reason"], record["offences"],
+                 tuple(requests.get(record["user"], ()))) for record in records]
+
+        if keys != self.keys:
+            self.update_rows(keys)
+
+        for record, key in zip(records, keys):
+            self.rows[key][1].set_label(plugin.format_ban_status(record))
+
+    def create_row(self, key):
+        plugin = self.plugin
+        user, _category, reason, offences, paths = key
+
+        if offences > 1:
+            reason = "%s ban · %s" % (plugin.ordinal(offences), reason)
+
+        tooltip = None
+
+        if paths:
+            tooltip = "Files %s wanted, most recent first:\n%s" % (user, "\n".join(paths))
+
+        return self.build_row(user, (reason, self.wanted_line(paths)), tooltip)
+
+
+class HistoryView(UserList):
+    """Everyone in the database: why they were caught, how often, which files they wanted
+    and when they were unbanned."""
+
+    MAX_LISTED = 500
+    EVENT_NAMES = {"caught": "Caught", "unbanned": "Unbanned", "reformed": "Started sharing"}
+
+    def __init__(self, plugin, parent, application):
+        from gi.repository import Gtk
+
+        super().__init__(plugin, parent, application)
+
+        self.loaded = None      # (database changes, search text, files shown) the rows are from
+        self.search_entry.set_placeholder_text("Search names, reasons or files…")
+
+        for widget in (self.heading, self.summary, self.search_entry,
+                       Gtk.Frame(child=self.scrolled_window, visible=True)):
+            add(self.widget, widget)
+
+        self.refresh(force=True)
+
+    def refresh(self, force=False):
+        plugin = self.plugin
+        database = plugin.database
+
+        if database is None or (not force and not self.list_box.get_mapped()):
+            return
+
+        search = self.get_search_text()
+        show_files = plugin.settings["save_requests"]
+        state = (database.changes, search, show_files)
+
+        if state == self.loaded:
+            return
+
+        self.loaded = state
+        records = database.get_history()
+        requests = database.get_requests({record["user"] for record in records}) if show_files else {}
+        users = {record["user"] for record in records}
+
+        self.heading.set_markup("<big><b>%d</b></big> users in history" % len(users))
+
+        if search:
+            records = [record for record in records
+                       if self.matches(search, (record["user"], record["reason"], record["unban_reason"],
+                                                *requests.get(record["user"], ())))]
+
+        days = plugin.settings["forget_days"]
+        summary = ("Users are forgotten %d days after their last ban ended." % days if days
+                   else "Users are never forgotten.")
+
+        if len(records) > self.MAX_LISTED:
+            summary += " Showing the %d most recent." % self.MAX_LISTED
+            records = records[:self.MAX_LISTED]
+
+        self.summary.set_label(summary)
+        keys = [(record["user"], record["category"], record["reason"], record["offences"],
+                 bool(record["active"]), record["expires_at"], record["times"], record["last_caught"],
+                 record["unbanned_at"], record["unban_reason"], record["ended_at"],
+                 tuple(requests.get(record["user"], ()))) for record in records]
+
+        if keys != self.keys:
+            self.update_rows(keys)
+
+    def create_row(self, key):
+        plugin = self.plugin
+        (user, category, reason, _offences, active, expires_at, times, last_caught, unbanned_at,
+         unban_reason, ended_at, paths) = key
+
+        kind = "Slow user" if category == "slow" else "Leecher"
+        caught = "%s · caught %s" % (kind, "once" if times <= 1 else "%d times" % times)
+
+        if last_caught:
+            caught += ", last %s" % plugin.format_time(last_caught)
+
+        if active and plugin.is_punished(user):
+            status = "Banned now" if expires_at is None else "Banned until %s" % plugin.format_time(expires_at)
+        elif unbanned_at:
+            status = "Unbanned %s · %s" % (plugin.format_time(unbanned_at), unban_reason)
+        elif ended_at:
+            status = "Unbanned %s" % plugin.format_time(ended_at)
+        else:
+            status = "Not banned"
+
+        lines = ["%s · %s" % (caught, reason), status, self.wanted_line(paths)]
+
+        timeline = []
+
+        for event in plugin.database.get_events(user):
+            name = self.EVENT_NAMES.get(event["event"], event["event"])
+            details = ": " + event["reason"] if event["reason"] else ""
+            timeline.append("%s  %s%s" % (plugin.format_time(event["time"]), name, details))
+
+        tooltip = "\n".join(timeline)
+
+        if paths:
+            tooltip += "\n\nFiles wanted, most recent first:\n" + "\n".join(paths)
+
+        return self.build_row(user, lines, tooltip.strip() or None)
+
+
+class SettingsForm:
+    """Settings being edited, in the settings dialog or in the main window tab. The plugin keeps
+    running meanwhile, so the lists it changes by itself are kept up to date."""
+
+    LIVE_LISTS = ("detected_leechers", "never_ban")
+
+    def __init__(self, plugin, dialog):
+        self.plugin = plugin
+        self.dialog = dialog
+        self.layout = None
+        self.stack = None
+        self.view = None        # detected users
+        self.history = None
+        self.set_baseline()
+
+    def read(self, name):
+        return self.dialog._get_widget_data(  # pylint: disable=protected-access
+            self.dialog.option_widgets[name])
+
+    def set_baseline(self):
+        """Remember the current contents, to find out what the user changed."""
+
+        self.baseline = {name: self.read(name) for name in self.dialog.option_widgets}
+
+        for name in self.LIVE_LISTS:
+            self.baseline[name] = list(self.plugin.settings[name])
+
+    def get_changes(self):
+        changes = {}
+
+        for name, old_value in self.baseline.items():
+            value = self.read(name)
+
+            if name in self.LIVE_LISTS:
+                changed = set(value) != set(old_value)
+            else:
+                changed = value != old_value
+
+            if changed:
+                changes[name] = value
+
+        return changes
+
+    def sync(self):
+        """Show users who were detected or unbanned in the meantime, without losing the
+        user's own edits of the lists."""
+
+        for name in self.LIVE_LISTS:
+            live = list(self.plugin.settings[name])
+            old_value = self.baseline[name]
+
+            if live == old_value:
+                continue
+
+            treeview = self.dialog.option_widgets[name]
+            shown = self.read(name)
+            removed = set(old_value) - set(shown)
+            added = set(shown) - set(old_value)
+            target = (set(live) - removed) | added
+
+            for iterator in list(treeview.iterators.values()):
+                if treeview.get_row_value(iterator, "description") not in target:
+                    treeview.remove_row(iterator)
+
+            for item in dict.fromkeys(live):
+                if item in target and item not in shown:
+                    treeview.row_id += 1
+                    treeview.add_row([item, treeview.row_id], select_row=False)
+
+            self.baseline[name] = live
+
+    def save(self):
+        self.sync()
+
+        # Leave everything else as it is, since it may have been changed elsewhere
+        for name, value in self.get_changes().items():
+            self.plugin.settings[name] = value
+
+        self.set_baseline()
+
+    def refresh(self, force=False):
+        if force or (self.layout is not None and self.layout.get_mapped()):
+            self.sync()
+
+        for view in (self.view, self.history):
+            if view is not None:
+                view.refresh(force)
+
+
+class MainTab:
+    """Tab in the main window, with the detected users and the settings. Has the attributes
+    Nicotine+ expects from its own tabs."""
+
+    PAGE_ID = "anti_leecher"
+    TITLE = "Anti-Leecher"
+
+    def __init__(self, plugin, application):
+        from gi.repository import Gtk
+
+        self.plugin = plugin
+        self.application = application
+        self.window = application.window
+        self.form = None
+        self.fallback_view = None   # only the list, if the settings can't be shown
+        self.dialog = None          # settings dialog that is never shown, creates the options
+        self.dialog_widget = None
+        self.toolbar_default_widget = None
+
+        self.page = Gtk.Box(width_request=580, visible=True)
+        self.page.id = self.PAGE_ID
+        self.container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+
+        # Nicotine+ moves the title to the header bar, if that is enabled
+        self.toolbar = Gtk.Box(visible=False)
+        toolbar_content = Gtk.Box(hexpand=True, spacing=6, margin_top=6, margin_bottom=6, margin_start=6,
+                                  margin_end=6, visible=True)
+        self.toolbar_start_content = Gtk.Box(hexpand=True, visible=True)
+        self.toolbar_end_content = Gtk.Box(valign=Gtk.Align.CENTER, visible=True)
+
+        title = Gtk.Label(label=self.TITLE, margin_start=6, visible=True)
+        title.get_style_context().add_class("title")
+
+        # Filled when the tab is opened for the first time, to not slow down startup
+        self.content = Gtk.Box(vexpand=True, margin_top=12, margin_bottom=12, margin_start=12, margin_end=12,
+                               visible=True)
+
+        # Buttons for the settings
+        self.action_bar = Gtk.Box(spacing=6, margin_bottom=12, margin_start=12, margin_end=12, visible=False)
+        self.status_label = Gtk.Label(xalign=1, hexpand=True, margin_end=6, visible=True)
+        self.status_label.get_style_context().add_class("dim-label")
+        undo_button = Gtk.Button(label="Undo", visible=True)
+        undo_button.connect("clicked", self.on_undo)
+        self.apply_button = Gtk.Button(label="Apply", visible=True)
+        self.apply_button.connect("clicked", self.on_apply)
+        self.apply_button.get_style_context().add_class("suggested-action")
+
+        for box, widget in (
+            (self.toolbar_start_content, title),
+            (toolbar_content, self.toolbar_start_content), (toolbar_content, self.toolbar_end_content),
+            (self.action_bar, self.status_label), (self.action_bar, undo_button),
+            (self.action_bar, self.apply_button),
+            (self.toolbar, toolbar_content), (self.container, self.toolbar), (self.container, self.content),
+            (self.container, self.action_bar), (self.page, self.container)
+        ):
+            add(box, widget)
+
+    def install(self):
+        window, notebook = self.window, self.window.notebook
+
+        # Last, unless the user dragged the tab somewhere else before
+        order = config.sections["ui"]["modes_order"]
+        position = order.index(self.PAGE_ID) if self.PAGE_ID in order else -1
+
+        window.tabs[self.PAGE_ID] = self
+        notebook.insert_page(self.page, self.TITLE, focus_callback=self.on_focus, position=position)
+        notebook.get_tab_label(self.page).set_start_icon_name("action-unavailable-symbolic")
+        window.set_tab_expand(self.page)
+
+    def remove(self):
+        window, notebook = self.window, self.window.notebook
+
+        if notebook.page_num(self.page) != -1:
+            if window.current_page_id == self.PAGE_ID:
+                # Give the toolbar back before the tab disappears
+                pages = [notebook.get_nth_page(i) for i in range(notebook.get_n_pages())]
+                notebook.set_current_page(next(
+                    (page for page in pages if page is not self.page and page.get_visible()), None
+                ) or self.show_search_page())
+
+            notebook.remove_page(self.page)
+
+        window.tabs.pop(self.PAGE_ID, None)
+
+        if self.dialog_widget is not None:
+            self.dialog_widget.destroy()
+            self.dialog_widget = None
+
+    def show_search_page(self):
+        self.window.show_tab(self.window.search_page)
+        return self.window.search_page
+
+    def create_dialog(self):
+        """Nicotine+ creates the options in its settings dialog. Use one that stays hidden, and
+        let it treat the main window as its own, for the questions it asks."""
+
+        from pynicotine.gtkgui.dialogs.pluginsettings import PluginSettings
+        from pynicotine.gtkgui.dialogs.preferences import Preferences
+
+        if self.application.preferences is None:
+            # Needed to fill in the options, but it doesn't have to be shown
+            self.application.preferences = Preferences(self.application)
+
+        dialog = PluginSettings(self.application)
+        self.dialog_widget = dialog.widget
+        dialog.widget = self.window.widget
+        dialog.close = lambda *_args: None
+        dialog.plugin_id = self.plugin.internal_name
+        dialog.plugin_settings = self.plugin.metasettings
+        self.dialog = dialog
+
+    def load(self):
+        """Show the current settings."""
+
+        plugin = self.plugin
+        page_title = None
+
+        if self.dialog is None:
+            self.create_dialog()
+
+        if self.form is not None:
+            page_title = self.form.stack.get_visible_child_name()
+
+        add_options = plugin.original_add_options or type(self.dialog)._add_options
+        add_options(self.dialog)
+        form = SettingsForm(plugin, self.dialog)
+        plugin.build_settings_menu(form, self.window, plugin.TAB_PAGES, scrolled=True)
+
+        for child in list(self.content):
+            self.content.remove(child)
+
+        add(self.content, form.layout)
+        self.form = form
+
+        if page_title:
+            form.stack.set_visible_child_name(page_title)
+
+        form.stack.connect("notify::visible-child", self.update_action_bar)
+        self.update_action_bar()
+
+    def open(self):
+        if self.form is not None or self.fallback_view is not None:
+            return
+
+        try:
+            self.load()
+        except Exception as error:
+            self.plugin.log("Couldn't show the settings in the Anti-Leecher tab, use Preferences > Plugins: %s",
+                            error)
+            self.form = None
+
+            for child in list(self.content):
+                self.content.remove(child)
+
+            self.fallback_view = BanListView(self.plugin, self.window, self.application)
+            add(self.content, self.fallback_view.widget)
+
+    def update_action_bar(self, *_args):
+        changed = bool(self.form.get_changes())
+
+        self.action_bar.set_visible(
+            changed or self.form.stack.get_visible_child_name() not in self.plugin.LIST_PAGES)
+        self.status_label.set_label("Not applied yet" if changed else "")
+
+    def refresh(self, force=False):
+        if self.form is not None:
+            self.form.refresh(force)
+
+            if self.container.get_mapped():
+                self.update_action_bar()
+
+        elif self.fallback_view is not None:
+            self.fallback_view.refresh(force)
+
+    def reload(self):
+        """The settings were changed in the settings dialog."""
+        if self.form is not None:
+            self.load()
+
+    def on_focus(self, *_args):
+        self.open()
+        self.refresh(force=True)
+
+        view = self.fallback_view or self.form.view
+
+        if not view.list_box.get_mapped():
+            return False
+
+        view.list_box.grab_focus()
+        return True
+
+    def on_apply(self, *_args):
+        # Numbers are only updated once their field loses focus
+        self.apply_button.grab_focus()
+        self.form.save()
+        self.update_action_bar()
+
+    def on_undo(self, *_args):
+        self.load()
+
+    def destroy(self):
+        """Called by Nicotine+ when the main window is destroyed."""
+        self.plugin.main_tab = None
 
 
 class Plugin(BasePlugin):
@@ -217,8 +1026,8 @@ class Plugin(BasePlugin):
 
     # Side menu of the settings dialog. Options missing here end up under "Other".
     SETTINGS_PAGES = (
-        ("Leechers", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
-                      "auto_unban")),
+        ("General", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
+                     "auto_unban", "save_requests", "main_tab")),
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
                        "leech_repeat_lengths", "forget_days")),
         ("Never ban", ("never_ban", "never_ban_removed")),
@@ -228,13 +1037,25 @@ class Plugin(BasePlugin):
                                "sus_custom_patterns")),
         ("Bots", ("sus_username_u13", "bot_username_prefixes", "bot_username_patterns")),
         ("Slow users", ("speed_ban", "speed_ignore", "speed_exempt_buddies", "speed_min", "speed_unit",
-                        "speed_period", "speed_period_unit")),
-        ("Slow: threshold", ("speed_require_threshold", "speed_min_downloads", "speed_min_size",
-                             "speed_min_size_unit")),
-        ("Slow: unban + PM", ("speed_unban", "speed_unban_time", "speed_unban_unit", "speed_send_message",
-                              "speed_message")),
+                        "speed_period", "speed_period_unit", "speed_require_threshold", "speed_min_downloads",
+                        "speed_min_size", "speed_min_size_unit", "speed_unban", "speed_unban_time",
+                        "speed_unban_unit", "speed_send_message", "speed_message")),
         ("Detected users", ("detected_leechers",)),
+        ("History", ()),
     )
+
+    # Headings shown above these options, to split up long pages
+    SETTINGS_HEADINGS = {
+        "speed_require_threshold": "Threshold",
+        "speed_unban": "Unban and message",
+    }
+
+    # The tab in the main window starts with the list of detected users
+    LIST_PAGE = "Detected users"
+    HISTORY_PAGE = "History"
+    LIST_PAGES = (LIST_PAGE, HISTORY_PAGE)
+    # Settings pages without the last two (detected users and history), which come first in the tab
+    TAB_PAGES = ((LIST_PAGE, ()), (HISTORY_PAGE, ()), *SETTINGS_PAGES[:-2], ("Edit list", ("detected_leechers",)))
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -259,6 +1080,8 @@ class Plugin(BasePlugin):
             "bot_username_prefixes": [],
             "bot_username_patterns": [],
             "auto_unban": True,
+            "save_requests": True,
+            "main_tab": True,
             "detected_leechers": [],
             "leech_unban": False,
             "leech_unban_time": "6",
@@ -287,6 +1110,15 @@ class Plugin(BasePlugin):
             "speed_unban_unit": "Minutes",
             "speed_send_message": False,
             "speed_message": "Your download speed is too low, you have been temporarily banned. Please try again later."
+        }
+
+        self.commands = {
+            "al": {
+                "aliases": ["antileecher"],
+                "callback": self.al_command,
+                "description": "Anti-Leecher: show status, why a user was caught, unban or never ban them",
+                "parameters": ["<status|why|unban|never>", "[user]"]
+            }
         }
 
         self.metasettings = {
@@ -338,6 +1170,14 @@ class Plugin(BasePlugin):
             },
             "never_ban_removed": {
                 "description": "Add users to this list when you remove them from the detected leechers list",
+                "type": "bool"
+            },
+            "save_requests": {
+                "description": "Show which files detected users tried to download",
+                "type": "bool"
+            },
+            "main_tab": {
+                "description": "Show the Anti-Leecher tab in the main window",
                 "type": "bool"
             },
             "detected_leechers": {
@@ -435,6 +1275,10 @@ class Plugin(BasePlugin):
         }
 
         self.probed_users = {}
+
+        # Files users queued recently, saved to the database if they get caught
+        self.recent_requests = OrderedDict()   # user -> deque of (time, virtual path)
+        self.requests_version = 0
         self.invalid_patterns_logged = set()
         self.invalid_lengths_logged = set()
         self.invalid_regexes_logged = set()
@@ -462,11 +1306,10 @@ class Plugin(BasePlugin):
         self.original_add_options = None
         self.original_on_ok = None
         self.menu_failed = False
-        self.opened_leechers = []  # detected leechers list when the settings dialog was opened
         self.resized_dialog = None  # (dialog, original width, original height)
-        self.ban_filter = "all"
-        self.filter_widgets = None   # (filter name -> radio button, unban all button)
-        self.timer_view = None     # [list box, summary label, row keys, time labels] on the detected users page
+        self.dialog_form = None    # settings being edited in the settings dialog
+        self.main_tab = None       # tab in the main window
+        self.tab_failed = False
 
     def loaded_notification(self):
         # Nicotine+ names plugins after their folder. A leading space makes the
@@ -499,12 +1342,14 @@ class Plugin(BasePlugin):
         self.known_leechers = set(self.settings["detected_leechers"])
         self.last_tick = time.monotonic()
         self.timer_id = events.schedule(delay=self.CHECK_INTERVAL, callback=self.tick, repeat=True)
+        self.update_main_tab()
 
     def disable(self):
         if self.timer_id is not None:
             events.cancel_scheduled(self.timer_id)
             self.timer_id = None
 
+        self.remove_main_tab()
         self.remove_settings_menu()
         self.user_states.clear()
         self.offsets.clear()
@@ -640,6 +1485,34 @@ class Plugin(BasePlugin):
 
             self.probed_users.pop(user, None)
 
+    def is_banned_by_plugin(self, user):
+        return self.database.is_active(user, "leecher") or self.database.is_active(user, "slow")
+
+    def add_never_ban(self, users):
+        added = [user for user in dict.fromkeys(users) if not self.is_never_ban(user)]
+        self.settings["never_ban"].extend(added)
+
+        # Lifts their bans
+        self.process_never_ban()
+        self.refresh_views(force=True)
+        return added
+
+    @staticmethod
+    def format_time(timestamp):
+        if not timestamp:
+            return "before this was recorded"
+
+        local = time.localtime(timestamp)
+        now = time.localtime()
+
+        if local[:3] == now[:3]:
+            return time.strftime("today %H:%M", local)
+
+        if local.tm_year == now.tm_year:
+            return time.strftime("%a %d %b %H:%M", local)
+
+        return time.strftime("%d %b %Y", local)
+
     def forgive(self, user):
         """Start counting from the first ban again."""
         self.database.reset_offences(user, "leecher")
@@ -683,25 +1556,30 @@ class Plugin(BasePlugin):
             if dialog.plugin_id != plugin.internal_name:
                 return
 
-            plugin.opened_leechers = list(plugin.settings["detected_leechers"])
-            plugin.timer_view = None
+            plugin.dialog_form = None
 
             try:
-                plugin.build_settings_menu(dialog)
+                form = SettingsForm(plugin, dialog)
+                plugin.build_settings_menu(form, dialog, plugin.SETTINGS_PAGES)
+                add(dialog.primary_container, form.layout)
+                plugin.dialog_form = form
                 plugin.enlarge_dialog(dialog)
             except Exception as error:
-                plugin.timer_view = None
                 plugin.log("Couldn't build the settings side menu, using the normal list: %s", error)
                 original(dialog, *args, **kwargs)
+                plugin.dialog_form = SettingsForm(plugin, dialog)
 
         def on_ok(dialog, *args, **kwargs):
             if dialog.plugin_id != plugin.internal_name:
                 original_on_ok(dialog, *args, **kwargs)
                 return
 
-            live = list(plugin.settings["detected_leechers"])
+            # The dialog saves its lists as they are shown
+            plugin.dialog_form.sync()
             original_on_ok(dialog, *args, **kwargs)
-            plugin.merge_detected_leechers(live)
+
+            if plugin.main_tab is not None:
+                plugin.main_tab.reload()
 
         dialog_class._add_options = add_options
         dialog_class.on_ok = on_ok
@@ -718,7 +1596,7 @@ class Plugin(BasePlugin):
             self.original_on_ok = None
 
         self.restore_dialog_size()
-        self.timer_view = None
+        self.dialog_form = None
 
     def enlarge_dialog(self, dialog):
         self.resized_dialog = (dialog, dialog.default_width, dialog.default_height)
@@ -729,19 +1607,6 @@ class Plugin(BasePlugin):
         if self.resized_dialog is not None:
             dialog, dialog.default_width, dialog.default_height = self.resized_dialog
             self.resized_dialog = None
-
-    def merge_detected_leechers(self, live):
-        """The dialog saves the list as it was when opened. Apply only the user's own
-        edits, so users detected or unbanned in the meantime aren't reverted."""
-
-        opened = set(self.opened_leechers)
-        saved = self.settings["detected_leechers"]
-        removed = opened - set(saved)
-        added = [user for user in saved if user not in opened]
-
-        self.settings["detected_leechers"] = list(dict.fromkeys(
-            [user for user in live if user not in removed] + added
-        ))
 
     @staticmethod
     def ordinal(number):
@@ -793,7 +1658,7 @@ class Plugin(BasePlugin):
 
         return text
 
-    def unban_users(self, users, dialog=None, add_to_never_ban=False):
+    def unban_users(self, users, add_to_never_ban=False):
         """Lift every ban/ignore this plugin made for these users. Like removing them from
         the detected leechers list, they are left alone for the rest of the session."""
 
@@ -818,28 +1683,7 @@ class Plugin(BasePlugin):
             if add_to_never_ban and not self.is_never_ban(user):
                 self.settings["never_ban"].append(user)
 
-                if dialog is not None:
-                    # Applying the dialog saves the rows it shows
-                    treeview = dialog.option_widgets["never_ban"]
-                    treeview.row_id += 1
-                    treeview.add_row([user, treeview.row_id])
-
-        if dialog is not None:
-            treeview = dialog.option_widgets["detected_leechers"]
-            users = set(users)
-
-            for iterator in list(treeview.iterators.values()):
-                if treeview.get_row_value(iterator, "description") in users:
-                    treeview.remove_row(iterator)
-
-        self.refresh_timer_view(force=True)
-
-    def get_selected_bans(self):
-        list_box, _summary, keys, _labels = self.timer_view
-        return list(dict.fromkeys(keys[row.get_index()][0] for row in list_box.get_selected_rows()))
-
-    def on_unban_selected(self, _button, dialog):
-        self.unban_users(self.get_selected_bans(), dialog, self.settings["never_ban_removed"])
+        self.refresh_views(force=True)
 
     def is_punished(self, user):
         network_filter = self.core.network_filter
@@ -856,167 +1700,291 @@ class Plugin(BasePlugin):
 
         return records
 
-    def on_ban_filter(self, button, ban_filter):
-        # Also called for the button that was turned off
-        if button.get_active():
-            self.ban_filter = ban_filter
-            self.refresh_timer_view(force=True)
+    # Export and import #
 
-    def on_unban_all(self, _button, dialog):
-        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+    EXPORTED_LISTS = (
+        ("never_ban", "Never ban"),
+        ("bot_username_prefixes", "bot names"),
+        ("bot_username_patterns", "bot name patterns"),
+        ("sus_custom_patterns", "suspicious share patterns"),
+    )
+    EXPORT_FORMAT = "anti-leecher-lists"
+    MAX_IMPORT_SIZE = 5 * 1024 * 1024
 
-        users = {record["user"] for record in self.filter_bans(self.database.get_active(), self.ban_filter)}
-        message = "Unban all %d users banned by this plugin, and clear the detected leechers list?"
+    def build_backup_row(self, form, parent, page):
+        from gi.repository import Gtk
 
-        if self.ban_filter == "all":
-            users.update(self.settings["detected_leechers"])
-        elif self.ban_filter == "timed":
-            message = "Unban the %d users whose ban has a timer? Permanent bans are kept."
-        else:
-            message = "Unban the %d permanently banned users? Bans with a timer are kept."
+        row = Gtk.Box(spacing=12, margin_top=12, visible=True)
+        label = Gtk.Label(
+            label="Export or import the Never ban list, bot names and patterns, and suspicious share patterns",
+            xalign=0, wrap=True, hexpand=True, visible=True)
+        export_button = Gtk.Button(label="Export…", valign=Gtk.Align.CENTER, visible=True)
+        import_button = Gtk.Button(label="Import…", valign=Gtk.Align.CENTER, visible=True)
+        export_button.connect("clicked", self.on_export, form, parent)
+        import_button.connect("clicked", self.on_import, form, parent)
 
-        if not users:
-            return
+        for widget in (label, export_button, import_button):
+            add(row, widget)
 
-        OptionDialog(
-            parent=dialog,
-            title="Unban All",
-            message=message % len(users),
-            destructive_response_id="ok",
-            callback=self.on_unban_all_response,
-            callback_data=(sorted(users), dialog)
+        add(page, row)
+
+    def show_message(self, parent, title, message):
+        from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+        MessageDialog(parent=parent, title=title, message=message).present()
+
+    def on_export(self, _button, form, parent):
+        from pynicotine.gtkgui.widgets.filechooser import FileChooserSave
+
+        FileChooserSave(
+            parent=parent, callback=self.on_export_selected, callback_data=(form, parent),
+            title="Export Anti-Leecher Lists", initial_file="anti-leecher-lists.json"
         ).present()
 
-    def on_unban_all_response(self, _dialog, _response_id, data):
-        # The plugin may have been turned off while the question was open
-        if self.database is not None:
-            self.unban_users(*data)
+    def on_export_selected(self, selected, data):
+        form, parent = data
 
-    def build_timer_view(self, dialog, page, add):
-        from gi.repository import Gtk
-
-        # Allow removing several users at once from the normal list as well
-        dialog.option_widgets["detected_leechers"].widget.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
-
-        summary = Gtk.Label(xalign=0, wrap=True, visible=True)
-        list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, visible=True)
-        scrolled_window = Gtk.ScrolledWindow(
-            child=list_box, hexpand=True, vexpand=True, min_content_height=125,
-            hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True
-        )
-
-        scrolled_window.get_style_context().add_class("border-bottom")
-
-        buttons = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6, visible=True)
-        unban_selected = Gtk.Button(label="Unban Selected", sensitive=False, visible=True)
-        unban_selected.connect("clicked", self.on_unban_selected, dialog)
-        unban_all = Gtk.Button(label="Unban All…", visible=True)
-        unban_all.connect("clicked", self.on_unban_all, dialog)
-
-        for button in (unban_selected, unban_all):
-            button.get_style_context().add_class("flat")
-            add(buttons, button)
-
-        list_box.connect(
-            "selected-rows-changed", lambda box: unban_selected.set_sensitive(bool(box.get_selected_rows())))
-
-        filter_box = Gtk.Box(spacing=18, visible=True)
-        radio_class = Gtk.CheckButton if Gtk.get_major_version() >= 4 else Gtk.RadioButton
-        radios = {}
-        self.ban_filter = "all"
-
-        for ban_filter, label, _unban_label in self.BAN_FILTERS:
-            radio = radio_class(group=next(iter(radios.values()), None), label=label, visible=True)
-            radio.set_active(ban_filter == self.ban_filter)
-            radio.connect("toggled", self.on_ban_filter, ban_filter)
-            radios[ban_filter] = radio
-            add(filter_box, radio)
-
-        self.filter_widgets = (radios, unban_all)
-
-        frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
-        add(frame_box, scrolled_window)
-        add(frame_box, buttons)
-        add(page, summary)
-        add(page, filter_box)
-        add(page, Gtk.Frame(child=frame_box, visible=True))
-
-        self.timer_view = [list_box, summary, None, []]
-        self.refresh_timer_view(force=True)
-
-    def refresh_timer_view(self, force=False):
-        """Update the countdowns while the detected users page is on screen."""
-
-        if self.timer_view is None:
+        try:
+            count = self.export_lists(selected[0], form)
+        except (OSError, ValueError) as error:
+            self.show_message(parent, "Export Failed", str(error))
             return
 
-        list_box, summary, old_keys, labels = self.timer_view
+        self.log("Exported %d entries to %s", (count, selected[0]))
+        self.show_message(parent, "Export Done", "Saved %d entries to %s" % (count, selected[0]))
 
-        if not force and not list_box.get_mapped():
+    def export_lists(self, path, form):
+        """Saves the lists as shown, including changes that weren't applied yet."""
+
+        data = {"format": self.EXPORT_FORMAT, "version": 1}
+
+        for name, _label in self.EXPORTED_LISTS:
+            data[name] = list(dict.fromkeys(form.read(name)))
+
+        temp_path = path + ".tmp"
+
+        with open(temp_path, "w", encoding="utf-8") as file_handle:
+            json.dump(data, file_handle, indent=2, ensure_ascii=False)
+            file_handle.write("\n")
+
+        os.replace(temp_path, path)
+        return sum(len(data[name]) for name, _label in self.EXPORTED_LISTS)
+
+    def on_import(self, _button, form, parent):
+        from pynicotine.gtkgui.widgets.filechooser import FileChooser
+
+        FileChooser(
+            parent=parent, callback=self.on_import_selected, callback_data=(form, parent),
+            title="Import Anti-Leecher Lists"
+        ).present()
+
+    def on_import_selected(self, selected, data):
+        form, parent = data
+
+        try:
+            added = self.import_lists(selected[0], form)
+        except (OSError, ValueError) as error:
+            self.show_message(parent, "Import Failed", "Couldn't read %s: %s" % (selected[0], error))
             return
 
-        from gi.repository import Gtk, Pango
+        total = sum(added.values())
 
-        all_records = self.database.get_active()
-        records = self.filter_bans(all_records, self.ban_filter)
-        summary_text = self.format_statistics()
-        radios, unban_all = self.filter_widgets
+        if not total:
+            self.show_message(parent, "Nothing to Import", "Everything in this file is already in your lists.")
+            return
 
-        for ban_filter, label, unban_label in self.BAN_FILTERS:
-            radios[ban_filter].set_label("%s (%d)" % (label, len(self.filter_bans(all_records, ban_filter))))
+        details = ", ".join("%d %s" % (count, label) for (name, label) in self.EXPORTED_LISTS
+                            for count in (added[name],) if count)
+        self.show_message(parent, "Imported", "Added %s.\n\nClick Apply to keep them." % details)
 
-            if ban_filter == self.ban_filter:
-                unban_all.set_label(unban_label)
-                unban_all.set_sensitive(bool(records))
+    def import_lists(self, path, form):
+        """Adds the entries that are missing to the lists shown. Nothing is removed,
+        and nothing is saved until the user clicks Apply."""
 
-        if len(records) > self.MAX_LISTED_BANS:
-            summary_text += " Showing the first %d." % self.MAX_LISTED_BANS
-            records = records[:self.MAX_LISTED_BANS]
+        if os.path.getsize(path) > self.MAX_IMPORT_SIZE:
+            raise ValueError("the file is too large")
 
-        summary.set_label(summary_text)
-        keys = [(record["user"], record["category"], record["reason"], record["offences"]) for record in records]
+        with open(path, encoding="utf-8") as file_handle:
+            data = json.load(file_handle)
 
-        # Only rebuild the rows when something other than the time changed
-        if keys != old_keys:
-            selected = set(self.get_selected_bans()) if old_keys else ()
+        if not isinstance(data, dict) or data.get("format") != self.EXPORT_FORMAT:
+            raise ValueError("this isn't an Anti-Leecher lists file")
 
-            for row in list(list_box):
-                list_box.remove(row)
+        added = {}
 
-            labels.clear()
+        for name, _label in self.EXPORTED_LISTS:
+            entries = data.get(name, [])
 
-            for user, _category, reason, offences in keys:
-                row = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10,
-                              visible=True)
-                details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, visible=True)
-                name = Gtk.Label(label=user, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True)
+            if not isinstance(entries, list):
+                raise ValueError("'%s' isn't a list" % name)
 
-                if offences > 1:
-                    reason = "%s ban · %s" % (self.ordinal(offences), reason)
+            treeview = form.dialog.option_widgets[name]
+            shown = set(form.read(name))
+            added[name] = 0
 
-                reason_label = Gtk.Label(label=reason, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True)
-                reason_label.get_style_context().add_class("dim-label")
-                status = Gtk.Label(xalign=1, visible=True)
-                labels.append(status)
+            for entry in entries:
+                if not isinstance(entry, str):
+                    continue
 
-                for box, widget in ((details, name), (details, reason_label), (row, details), (row, status)):
-                    (box.append if hasattr(box, "append") else box.add)(widget)
+                entry = entry.strip()[:500]
 
-                list_box.insert(row, -1)
+                if entry and entry not in shown:
+                    shown.add(entry)
+                    treeview.row_id += 1
+                    treeview.add_row([entry, treeview.row_id], select_row=False)
+                    added[name] += 1
 
-            self.timer_view[2] = keys
+        return added
 
-            # Keep the selection when someone is added or unbanned meanwhile
-            for index, key in enumerate(keys):
-                if key[0] in selected:
-                    list_box.select_row(list_box.get_row_at_index(index))
+    def refresh_views(self, force=False):
+        """Update the lists of detected users that are on screen."""
 
-        for record, label in zip(records, labels):
-            label.set_label(self.format_ban_status(record))
+        for view in (self.dialog_form, self.main_tab):
+            if view is not None:
+                view.refresh(force)
 
-    def build_settings_menu(self, dialog):
+    # Chat commands #
+
+    def al_command(self, args, user=None, room=None):
+        """/al status, /al why <user>, /al unban <user>, /al never <user>. In a private
+        chat, the user defaults to the person you're chatting with."""
+
+        action, _separator, target = args.strip().partition(" ")
+        target = target.strip() or user
+
+        if self.database is None:
+            return False
+
+        if action == "status":
+            self.output(self.format_status())
+            return True
+
+        if not target:
+            self.output("Usage: /al %s <user>" % action)
+            return False
+
+        if action == "why":
+            for line in self.describe_user(target):
+                self.output(line)
+            return True
+
+        if action == "unban":
+            if not self.is_banned_by_plugin(target) and target not in self.settings["detected_leechers"]:
+                self.output("%s isn't banned by Anti-Leecher." % target)
+                return False
+
+            self.unban_users([target], self.settings["never_ban_removed"])
+            self.output("Unbanned %s." % target)
+            return True
+
+        if action == "never":
+            if not self.add_never_ban([target]):
+                self.output("%s is already on the never ban list." % target)
+                return True
+
+            self.output("Added %s to the never ban list. They won't be checked or banned." % target)
+            return True
+
+        return False
+
+    def format_status(self):
+        records = self.database.get_active()
+        timed = len(self.filter_bans(records, "timed"))
+        return "Anti-Leecher: %d banned now (%d with a timer, %d permanent). %s" % (
+            len(records), timed, len(records) - timed, self.format_statistics())
+
+    def describe_user(self, user):
+        records = [record for record in self.database.get_history() if record["user"] == user]
+        lines = []
+
+        if self.is_never_ban(user):
+            lines.append("%s is on the never ban list." % user)
+
+        if not records:
+            return lines or ["%s isn't in the Anti-Leecher database." % user]
+
+        for record in records:
+            kind = "slow user" if record["category"] == "slow" else "leecher"
+            line = "%s, %s: %s. Caught %s" % (user, kind, record["reason"],
+                                              "once" if record["times"] <= 1 else "%d times" % record["times"])
+
+            if record["last_caught"]:
+                line += ", last %s" % self.format_time(record["last_caught"])
+
+            if record["active"] and self.is_punished(user):
+                line += ". " + self.format_ban_status(record)
+            elif record["unbanned_at"]:
+                line += ". Unbanned %s (%s)" % (self.format_time(record["unbanned_at"]), record["unban_reason"])
+            else:
+                line += ". Not banned"
+
+            lines.append(line + ".")
+
+        if self.settings["save_requests"]:
+            paths = self.database.get_requests([user]).get(user, [])
+
+            if paths:
+                lines.append("Wanted: %s" % ", ".join(self.short_path(path) for path in paths[:5])
+                             + (" (+%d more)" % (len(paths) - 5) if len(paths) > 5 else ""))
+
+        return lines
+
+    # Main window tab #
+
+    def update_main_tab(self):
+        """Add or remove the tab, depending on the setting. Nicotine+ has no official way to
+        add one, so everything else keeps working if an update makes this fail."""
+
+        if not self.settings["main_tab"]:
+            self.remove_main_tab()
+            self.tab_failed = False
+            return
+
+        # Not loaded in headless mode
+        module = sys.modules.get("pynicotine.gtkgui.application")
+
+        if module is None or self.main_tab is not None or self.tab_failed:
+            return
+
+        tab = None
+
+        try:
+            application = next(
+                (owner for callbacks in events._callbacks.values()  # pylint: disable=protected-access
+                 for owner in (getattr(callback, "__self__", None) for callback in callbacks)
+                 if isinstance(owner, module.Application)), None
+            )
+
+            if application is None or application.window is None:
+                return
+
+            tab = MainTab(self, application)
+            tab.install()
+            self.main_tab = tab
+        except Exception as error:
+            self.tab_failed = True
+            self.log("Couldn't add the Anti-Leecher tab to the main window: %s", error)
+
+            if tab is not None:
+                self.main_tab = tab
+                self.remove_main_tab()
+
+    def remove_main_tab(self):
+        tab, self.main_tab = self.main_tab, None
+
+        if tab is None:
+            return
+
+        try:
+            tab.remove()
+        except Exception as error:
+            self.log("Couldn't remove the Anti-Leecher tab from the main window: %s", error)
+
+    def build_settings_menu(self, form, parent, menu_pages, scrolled=False):
+        """Arrange the options of a settings dialog into pages, with a side menu."""
+
         from gi.repository import Gtk
 
+        dialog = form.dialog
         container = dialog.primary_container
         rows = list(container)
         names = [name for name, data in dialog.plugin_settings.items() if data.get("type")]
@@ -1024,13 +1992,9 @@ class Plugin(BasePlugin):
         if len(rows) != len(names):
             raise RuntimeError("unexpected dialog layout")
 
-        def add(box, widget):
-            # GTK 4 / GTK 3
-            (box.append if hasattr(box, "append") else box.add)(widget)
-
         widgets = dict(zip(names, rows))
-        listed = {name for _title, page_names in self.SETTINGS_PAGES for name in page_names}
-        pages = [*self.SETTINGS_PAGES, ("Other", [name for name in names if name not in listed])]
+        listed = {name for _title, page_names in menu_pages for name in page_names}
+        pages = [*menu_pages, ("Other", [name for name in names if name not in listed])]
 
         stack = Gtk.Stack(hexpand=True, vexpand=True, vhomogeneous=False, visible=True)
         sidebar = Gtk.StackSidebar(stack=stack, visible=True)
@@ -1042,30 +2006,66 @@ class Plugin(BasePlugin):
         for title, page_names in pages:
             page_rows = [widgets[name] for name in page_names if name in widgets]
 
-            if not page_rows:
+            if not page_rows and title not in self.LIST_PAGES:
                 continue
 
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
 
-            if "detected_leechers" in page_names:
-                self.build_timer_view(dialog, page, add)
+            application = dialog.application
 
-            for row in page_rows:
-                add(page, row)
+            if title == self.LIST_PAGE:
+                form.view = BanListView(self, parent, application)
+                add(page, form.view.widget)
+
+            elif title == self.HISTORY_PAGE:
+                form.history = HistoryView(self, parent, application)
+                add(page, form.history.widget)
+
+            for name in page_names:
+                if name not in widgets:
+                    continue
+
+                if name in self.SETTINGS_HEADINGS:
+                    heading = Gtk.Label(label=self.SETTINGS_HEADINGS[name], xalign=0, margin_top=12,
+                                        visible=True)
+                    heading.get_style_context().add_class("heading")
+                    add(page, heading)
+
+                add(page, widgets[name])
+
+            if title == "General":
+                self.build_backup_row(form, parent, page)
 
             stack.add_titled(page, title, title)
 
+        # Allow removing several users at once from the normal list as well
+        dialog.option_widgets["detected_leechers"].widget.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+
+        content = stack
+
+        if scrolled:
+            # The settings dialog scrolls by itself
+            content = Gtk.ScrolledWindow(
+                child=stack, hexpand=True, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True)
+            stack.connect("notify::visible-child", lambda *_args: content.get_vadjustment().set_value(0))
+
         add(layout, sidebar)
-        add(layout, stack)
-        add(container, layout)
+        add(layout, content)
+        form.layout = layout
+        form.stack = stack
 
     def tick(self):
+        # Nicotine+ may still run a tick that was already queued when the plugin was turned off
+        if self.timer_id is None:
+            return
+
         try:
             self.install_settings_menu()
+            self.update_main_tab()
             self.sync_detected_leechers()
             self.process_never_ban()
             self.process_leech_unbans()
-            self.refresh_timer_view()
+            self.refresh_views()
             self.process_unbans()
             self.clean_database()
             self.check_speeds()
@@ -1292,6 +2292,7 @@ class Plugin(BasePlugin):
 
         self.database.save(user, "leecher", details, offences, expires_at)
         self.database.add_event(user, "leecher", "caught", details)
+        self.save_requests(user)
 
         if offences > 1:
             actions.append("%s ban" % self.ordinal(offences))
@@ -1302,6 +2303,7 @@ class Plugin(BasePlugin):
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
 
     def accept(self, user, num_files, num_folders, is_buddy=False):
+        self.recent_requests.pop(user, None)
         was_detected = user in self.settings["detected_leechers"]
 
         if was_detected:
@@ -1333,6 +2335,7 @@ class Plugin(BasePlugin):
 
     def undo_punishment(self, user, reason):
         self.database.deactivate(user, "leecher")
+        self.database.add_event(user, "leecher", "unbanned", reason)
 
         network_filter = self.core.network_filter
         actions = []
@@ -1462,7 +2465,13 @@ class Plugin(BasePlugin):
     # Notifications #
 
     def upload_queued_notification(self, user, virtual_path, real_path):
-        if user in self.probed_users or self.is_never_ban(user):
+        if self.settings["save_requests"] and not self.is_never_ban(user) and self.probed_users.get(user) != "okay":
+            self.remember_request(user, virtual_path)
+
+        if self.is_never_ban(user):
+            return
+
+        if user in self.probed_users:
             return
 
         self.probed_users[user] = "requesting_stats"
@@ -1477,6 +2486,42 @@ class Plugin(BasePlugin):
 
         # Cached stats may be outdated, request fresh ones
         self.core.users.request_user_stats(user)
+
+    MAX_REMEMBERED_USERS = 1000
+
+    def remember_request(self, user, virtual_path):
+        if not virtual_path:
+            return
+
+        requests = self.recent_requests.pop(user, None) or deque(maxlen=BanDatabase.MAX_REQUESTS)
+        requests.append((time.time(), virtual_path))
+        self.recent_requests[user] = requests
+
+        while len(self.recent_requests) > self.MAX_REMEMBERED_USERS:
+            self.recent_requests.popitem(last=False)
+
+        # Caught already, but their request still came through
+        if self.database is not None and (self.database.is_active(user, "leecher")
+                                          or self.database.is_active(user, "slow")):
+            self.save_requests(user)
+
+    def save_requests(self, user, extra_paths=()):
+        if not self.settings["save_requests"]:
+            self.recent_requests.clear()
+            return
+
+        requests = list(self.recent_requests.pop(user, ()))
+        now = time.time()
+        requests += [(now, path) for path in extra_paths if path]
+
+        if requests:
+            self.database.add_requests(user, requests)
+            self.requests_version += 1
+
+    @staticmethod
+    def short_path(virtual_path):
+        """Last folder and file name, as the other user sees them."""
+        return "/".join(virtual_path.replace("\\", "/").rstrip("/").split("/")[-2:])
 
     def user_stats_notification(self, user, stats):
         self.check_user(
@@ -1612,6 +2657,10 @@ class Plugin(BasePlugin):
                                banned=banned_by_us, ignored=ignored_by_us)
             self.database.add_event(user, "slow", "caught", details)
 
+            # What they were downloading or had queued
+            self.save_requests(user, [transfer.virtual_path for transfer in self.iter_uploads()
+                                      if transfer.username == user])
+
         if delay > 0 and (banned_by_us or ignored_by_us):
             actions.append("unban in %s" % self.format_duration(delay))
 
@@ -1632,6 +2681,7 @@ class Plugin(BasePlugin):
         actions = []
 
         self.database.deactivate(user, "slow")
+        self.database.add_event(user, "slow", "unbanned", reason)
 
         if self.database.is_active(user, "leecher"):
             return
