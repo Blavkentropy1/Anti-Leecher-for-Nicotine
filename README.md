@@ -13,7 +13,7 @@ When someone queues a download from you, it checks how much they share. If it's 
   - **Divisible by 25 (optional).** File and folder counts both divisible by 25, like `150/25` or `1000/100`.
   - **More folders than files (optional).**
 - **Ban circumvention (optional).** Bots that tweak their counts right after being flagged (e.g. +1 file) to look legit stay banned.
-- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`) or matches a pattern you add, plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
+- **Bot usernames (optional).** Ban users whose name starts with a prefix you list (e.g. `optbatch`, `musicpilot`, `slsk_`), plus an optional rule for 13-character names starting with `u`. Bots stay banned even if they share enough.
 - **Minimum download speed (optional).** Ban, ignore or message users who download from you too slowly. Can be limited to users with enough queued downloads, can skip buddies, and can lift the ban after a set time.
 - **0-file users get a second look.** SoulseekQt only reports share counts to the server once at startup, so users who show 0 files are double-checked by asking their client directly before anything happens.
 - **Auto-unban.** If a detected leecher starts sharing enough, they're unbanned and unignored automatically. Bans you made by hand are never touched.
@@ -27,6 +27,7 @@ All the optional detectors, timed bans and the speed check start **off**, so not
 
 Because this is **Soulseek, not Soul-take**.
 If you're here just to download and not contribute, go use Spotify or rip YouTube.
+
 
 ## Installation
 
@@ -43,8 +44,7 @@ If you're here just to download and not contribute, go use Spotify or rip YouTub
 
 > Don't run this alongside AL++ or another copy of Anti-Leecher. They'd act on the same users and undo each other's work.
 
-<img width="890" height="630" alt="detected-users" src="https://github.com/user-attachments/assets/1fa008a2-3567-447d-bc03-ed8f0a75370e" />
-
+<img width="890" height="630" alt="detected-users" src="https://github.com/user-attachments/assets/5d69df40-eaff-4dc5-9999-171824c0b34c" />
 
 ## Settings
 
@@ -52,7 +52,7 @@ Settings are split into pages, listed in the menu on the left. If a Nicotine+ up
 
 ### Leechers
 
-<img width="890" height="630" alt="leechers" src="https://github.com/user-attachments/assets/e775c010-780b-453d-a09f-c1eafef9b61f" />
+<img width="890" height="630" alt="leechers" src="https://github.com/user-attachments/assets/bef3b478-214c-4058-b420-7f30ec702086" />
 
 
 | Setting | What it does |
@@ -65,7 +65,7 @@ Settings are split into pages, listed in the menu on the left. If a Nicotine+ up
 
 ### Ban timer
 
-<img width="890" height="630" alt="ban-timer" src="https://github.com/user-attachments/assets/cce806c8-abd2-4e74-87e8-cf6b20dc4990" />
+<img width="890" height="630" alt="ban-timer" src="https://github.com/user-attachments/assets/93feb881-a879-42ad-b230-1664cdf056d7" />
 
 
 | Setting | What it does |
@@ -85,7 +85,7 @@ With a ban length of 6 hours and the default `24h, 7d, permanent`:
 | 3rd time | 7 days |
 | 4th time | Permanent |
 
-The count goes back to zero when the user shares enough, when you unban them, when you add them to the never ban list, or when they're forgotten after the number of days set above. New lengths apply from the next ban, not to timers already running.
+The count goes back to zero when the user shares enough, when you unban them, when you add them to the never ban list, or when they haven't been banned for 90 days. New lengths apply from the next ban, not to timers already running.
 
 ### Never ban
 
@@ -104,7 +104,7 @@ The count goes back to zero when the user shares enough, when you unban them, wh
 
 ### Suspicious shares and bots
 
-<img width="890" height="630" alt="suspicious-shares" src="https://github.com/user-attachments/assets/f0c73bc7-660a-4591-8965-64598416b292" />
+<img width="890" height="630" alt="suspicious-shares" src="https://github.com/user-attachments/assets/08831212-c2f8-4294-a671-0649fa9466a5" />
 
 
 | Setting | What it does |
@@ -120,12 +120,10 @@ The count goes back to zero when the user shares enough, when you unban them, wh
 | Bot username prefixes | One per entry. Anyone whose name starts with one of these is banned as a bot. |
 | Bot username patterns | One [regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax) per entry, case-sensitive. Use `^` and `$` to match the whole name. Invalid patterns are skipped and logged. |
 
-<img width="890" height="630" alt="bots" src="https://github.com/user-attachments/assets/f27a010a-b147-401d-bf5b-d684fd96706b" />
-
-
 For example, `^[a-z]+[A-Z][a-z]+[0-9]{4}$` matches names like `quietRiver4821`. Real people use names like that too (e.g. `musicLover1985`), and bots are banned permanently **even if they share enough**, so check *Detected users* now and then and put anyone caught by mistake on the **Never ban** list.
 
 Suspicious users and bots are handled with the same actions as leechers (ban, ignore, IP block, PM), but never get a timer.
+
 
 ### Slow users (minimum download speed)
 
@@ -195,6 +193,7 @@ The top list shows everyone the plugin has caught, why, and when they'll be unba
 **Q: Will the speed check unban someone I banned myself?**
 
 **A:** No. It only lifts bans and ignores it added itself.
+
 
 ## Credits
 
