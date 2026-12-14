@@ -338,16 +338,6 @@ Nicotine+ has no official way for plugins to add a tab or a settings menu, so th
 
 **A:** Yes, see [Hiding the tab](#hiding-the-tab).
 
-## Tests
-
-The `tests` folder has automated tests for the checks, bans, ban timer, statistics, settings check and database. With Nicotine+ installed, run them from the plugin folder:
-
-```
-python3 tests/test_anti_leecher.py
-```
-
-They use a stand-in for Nicotine+ and change nothing on disk.
-
 ## Credits
 
 - **BlavkEntropy1**: author.
