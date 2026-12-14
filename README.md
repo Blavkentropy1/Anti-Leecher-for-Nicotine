@@ -106,6 +106,7 @@ Right-click anyone on **Detected users** or **History** for Nicotine+'s usual us
 |---|---|
 | Recheck | Download their share list again and check it now. If they pass, they're unbanned. If they fail, they're banned. |
 | Ban as Leecher… | Ban them by hand, choosing which ban it is (see below). Also changes the ban of someone already banned. |
+| Add or Edit Note… | A note of your own, e.g. `Bot That Downloads Artwork`, shown on the right under their status in Detected users and History. Search finds it, and it stays if they're caught again. Leave it empty to remove it. Their ban doesn't change. |
 | Ban Permanently | Ban them forever. Sharing enough doesn't lift it. |
 | Unban | Lift the plugin's ban. |
 | Add to Never Ban List | Lift the ban and never check this user again. |
@@ -120,6 +121,7 @@ If you right-click a user who's part of a selection, these act on everyone selec
 - **Their next ban is picked for you** as you type a name: someone new gets the 1st ban, someone with two bans behind them gets the 3rd, and after the last one it picks Permanent. You can pick a different one.
 - **Already banned?** Choosing a ban changes theirs, starting from now. They don't get your leecher message twice, and History shows "Ban changed".
 - **Several names,** separated by commas, all get the same ban.
+- **Note (optional):** say why, e.g. `alt account of someone`. It's shown on the right under their status, and the search finds it. Changing a ban with a new note replaces the old one.
 
 They're treated like a caught leecher: banned, ignored and IP blocked as your settings say, and unbanned early if they start sharing enough (except Permanent). Banning someone by hand takes them off the Never ban list.
 

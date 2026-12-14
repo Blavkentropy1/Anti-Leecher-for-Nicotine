@@ -121,6 +121,34 @@ class BanDatabase:
                 if column not in columns:
                     self.connection.execute(
                         "ALTER TABLE share_sizes ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % column)
+
+            # Notes, kept apart from the reason
+            if "note" not in {row[1] for row in self.connection.execute("PRAGMA table_info(bans)")}:
+                self.connection.execute("ALTER TABLE bans ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+
+                # A version that put notes in the reason
+                for prefix in ("Banned by hand: ", "Banned permanently by hand: "):
+                    self.connection.execute(
+                        "UPDATE bans SET note = substr(reason, ?), reason = ? WHERE reason LIKE ? || '%'",
+                        (len(prefix) + 1, prefix[:-2], prefix))
+
+                # Reasons edited by hand with the old Edit Reason… become notes
+                edited = self.connection.execute("""
+                    SELECT bans.user, bans.category, bans.reason,
+                        (SELECT e.reason FROM events e WHERE e.user = bans.user AND e.category = bans.category
+                            AND e.event = 'caught'
+                            ORDER BY e.time DESC LIMIT 1) AS caught_reason
+                    FROM bans WHERE EXISTS (SELECT 1 FROM events e WHERE e.user = bans.user
+                        AND e.category = bans.category AND e.event = 'reason' AND e.reason = bans.reason)
+                """).fetchall()
+
+                for user, category, reason, caught_reason in edited:
+                    if caught_reason:
+                        self.connection.execute(
+                            "UPDATE bans SET note = ?, reason = ? WHERE user = ? AND category = ?",
+                            (reason, caught_reason, user, category))
+
+                self.connection.execute("UPDATE events SET event = 'note' WHERE event = 'reason'")
         except sqlite3.Error:
             self.connection.close()
             raise
@@ -131,6 +159,11 @@ class BanDatabase:
     def get(self, user, category):
         return self.connection.execute(
             "SELECT * FROM bans WHERE user = ? AND category = ?", (user, category)).fetchone()
+
+    def set_note(self, user, category, note):
+        self.changes += 1
+        return self.connection.execute(
+            "UPDATE bans SET note = ? WHERE user = ? AND category = ?", (note, user, category)).rowcount
 
     def is_active(self, user, category):
         record = self.get(user, category)
@@ -149,9 +182,14 @@ class BanDatabase:
             "SELECT * FROM bans WHERE active AND category = ? AND expires_at <= ?", (category, now)).fetchall()
 
     def save(self, user, category, reason, offences, expires_at, banned=True, ignored=True):
+        """Saves a ban. A note the user already has is kept."""
+
         self.changes += 1
         self.connection.execute(
-            "INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "INSERT INTO bans (user, category, reason, offences, expires_at, banned, ignored, active) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (user, category) DO UPDATE SET "
+            "reason = excluded.reason, offences = excluded.offences, expires_at = excluded.expires_at, "
+            "banned = excluded.banned, ignored = excluded.ignored, active = 1",
             (user, category, reason, offences, expires_at, bool(banned), bool(ignored)))
         self.connection.execute("DELETE FROM ended WHERE user = ? AND category = ?", (user, category))
 
@@ -417,8 +455,9 @@ class UserList:
 
         self.keys = keys
 
-    def build_row(self, user, lines, tooltip=None, status_text=None):
-        """Row with the name, dimmed lines below it and an optional status on the right."""
+    def build_row(self, user, lines, tooltip=None, status_text=None, note=None):
+        """Row with the name, dimmed lines below it, and on the right an optional status
+        with the user's note under it."""
 
         from gi.repository import Gtk, Pango
 
@@ -433,8 +472,18 @@ class UserList:
                 add(details, label)
 
         status = Gtk.Label(label=status_text or "", xalign=1, visible=True)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, visible=True)
+        add(right, status)
+
+        if note:
+            note_label = Gtk.Label(label=note, xalign=1, ellipsize=Pango.EllipsizeMode.END, max_width_chars=40,
+                                   visible=True)
+            note_label.get_style_context().add_class("dim-label")
+            note_label.set_tooltip_text(note)
+            add(right, note_label)
+
         add(box, details)
-        add(box, status)
+        add(box, right)
 
         if tooltip:
             box.set_tooltip_text(tooltip)
@@ -483,6 +532,7 @@ class UserList:
             ("", None),
             ("#" + "Recheck", self.on_menu_recheck),
             ("#" + "Ban as Leecher…", self.on_menu_ban_as_leecher),
+            ("#" + "Add or Edit Note…", self.on_menu_edit_note),
             ("#" + "Ban Permanently", self.on_menu_ban_permanently),
             ("#" + "Unban", self.on_menu_unban),
             ("#" + "Add to Never Ban List", self.on_menu_never_ban)
@@ -522,6 +572,8 @@ class UserList:
 
         plugin = self.plugin
         menu.actions["Recheck"].set_enabled(plugin.share_list_hooked)
+        has_record = any(plugin.get_reason_record(name) is not None for name in self.menu_users)
+        menu.actions["Add or Edit Note…"].set_enabled(has_record)
         menu.actions["Ban Permanently"].set_enabled(
             not all(plugin.is_permanently_banned(name) for name in self.menu_users))
         menu.actions["Unban"].set_enabled(any(plugin.is_banned_by_plugin(name) for name in self.menu_users))
@@ -530,6 +582,33 @@ class UserList:
 
     def on_menu_recheck(self, *_args):
         self.plugin.recheck_users(self.menu_users)
+
+    def on_menu_edit_note(self, *_args):
+        from pynicotine.gtkgui.widgets.dialogs import EntryDialog
+
+        users = [user for user in self.menu_users if self.plugin.get_reason_record(user) is not None]
+
+        if not users:
+            return
+
+        record = self.plugin.get_reason_record(users[0])
+        who = users[0] if len(users) == 1 else "these %d users" % len(users)
+
+        EntryDialog(
+            parent=self.parent,
+            title="Note",
+            message="Note for %s, shown under their status on the right. Leave it empty to remove it." % who,
+            default=record["note"],
+            action_button_label="_Save",
+            callback=self.on_edit_note_response,
+            callback_data=users
+        ).present()
+
+    def on_edit_note_response(self, dialog, _response_id, users):
+        note = dialog.get_entry_value()
+
+        for user in users:
+            self.plugin.set_note(user, note)
 
     def on_menu_ban_as_leecher(self, *_args):
         self.on_ban_user(None, self.menu_users)
@@ -556,7 +635,8 @@ class UserList:
             title="Ban a User",
             message="Who do you want to ban, and which ban should it be? Their next ban is picked for "
                     "you. Choosing a ban for someone who is already banned changes their ban. To ban "
-                    "several people the same way, separate their names with commas.",
+                    "several people the same way, separate their names with commas. A note is shown "
+                    "under their status.",
             default=", ".join(users),
             use_second_entry=True,
             second_entry_editable=False,
@@ -572,14 +652,24 @@ class UserList:
             dialog.second_entry_combobox.set_text(labels[plugin.get_next_ban_choice(names)])
 
         dialog.entry_combobox.connect("changed", on_name_changed)
+
+        # Optional note, shown as the reason in the lists
+        from gi.repository import Gtk
+
+        dialog.note_entry = Gtk.Entry(
+            placeholder_text="Note (optional), e.g. alt account of someone", max_length=self.plugin.MAX_NOTE_LENGTH,
+            activates_default=True, visible=True)
+        add(dialog.entry_container, dialog.note_entry)
         dialog.present()
 
     def on_ban_user_response(self, dialog, _response_id, choices):
         choice = choices.get(dialog.get_second_entry_value(), self.plugin.NEXT_BAN)
+        note_entry = getattr(dialog, "note_entry", None)
+        note = note_entry.get_text() if note_entry is not None else ""
 
         for user in dialog.get_entry_value().split(","):
             if user.strip():
-                self.plugin.ban_as_leecher(user, choice)
+                self.plugin.ban_as_leecher(user, choice, note)
 
     def on_menu_ban_permanently(self, *_args):
         self.plugin.ban_permanently(self.menu_users)
@@ -791,7 +881,8 @@ class BanListView(UserList):
 
         if search:
             records = [record for record in records
-                       if self.matches(search, (record["user"], record["reason"], *requests.get(record["user"], ())))]
+                       if self.matches(search, (record["user"], record["reason"], record["note"],
+                                                *requests.get(record["user"], ())))]
 
         if search or self.ban_number:
             self.unban_all.set_label("Unban All Shown…")
@@ -806,7 +897,8 @@ class BanListView(UserList):
         self.summary.set_label(summary_text)
         keys = [(record["user"], record["category"], record["reason"], record["offences"],
                  tuple(requests.get(record["user"], ())), record["banned_at"],
-                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None)
+                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None,
+                 record["note"])
                 for record in records]
 
         if keys != self.keys:
@@ -817,7 +909,7 @@ class BanListView(UserList):
 
     def create_row(self, key):
         plugin = self.plugin
-        user, _category, reason, offences, paths, banned_at, shared_size = key
+        user, _category, reason, offences, paths, banned_at, shared_size, note = key
 
         if shared_size is not None:
             # Also for bans from before the size was known, once you browse them
@@ -834,7 +926,7 @@ class BanListView(UserList):
         if paths:
             tooltip = "Files %s wanted, most recent first:\n%s" % (user, "\n".join(paths))
 
-        return self.build_row(user, (reason, self.wanted_line(paths)), tooltip)
+        return self.build_row(user, (reason, self.wanted_line(paths)), tooltip, note=note)
 
 
 class HistoryView(UserList):
@@ -843,7 +935,7 @@ class HistoryView(UserList):
 
     MAX_LISTED = 500
     EVENT_NAMES = {"caught": "Caught", "unbanned": "Unbanned", "reformed": "Started sharing",
-                   "changed": "Ban changed"}
+                   "changed": "Ban changed", "note": "Note"}
 
     def __init__(self, plugin, parent, application):
         from gi.repository import Gtk
@@ -999,7 +1091,7 @@ class HistoryView(UserList):
         if search:
             records = [record for record in records
                        if self.matches(search, (record["user"], record["reason"], record["unban_reason"],
-                                                *requests.get(record["user"], ())))]
+                                                record["note"], *requests.get(record["user"], ())))]
 
         days = plugin.settings["forget_days"]
         summary = ("Users are forgotten %d days after their last ban ended." % days if days
@@ -1016,7 +1108,8 @@ class HistoryView(UserList):
                  bool(record["active"]), record["expires_at"], record["times"], record["last_caught"],
                  record["unbanned_at"], record["unban_reason"], record["ended_at"],
                  tuple(requests.get(record["user"], ())),
-                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None)
+                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None,
+                 record["note"])
                 for record in records]
 
         if keys != self.keys:
@@ -1025,7 +1118,7 @@ class HistoryView(UserList):
     def create_row(self, key):
         plugin = self.plugin
         (user, category, reason, _offences, active, expires_at, times, last_caught, unbanned_at,
-         unban_reason, ended_at, paths, shared_size) = key
+         unban_reason, ended_at, paths, shared_size, note) = key
 
         if shared_size is not None:
             reason = "%s · %s" % (reason, shared_size)
@@ -1059,7 +1152,7 @@ class HistoryView(UserList):
         if paths:
             tooltip += "\n\nFiles wanted, most recent first:\n" + "\n".join(paths)
 
-        return self.build_row(user, lines, tooltip.strip() or None)
+        return self.build_row(user, lines, tooltip.strip() or None, note=note)
 
 
 class StatsView:
@@ -2458,7 +2551,36 @@ class Plugin(BasePlugin):
 
         return "%d seconds" % seconds
 
-    def ban_as_leecher(self, user, choice=NEXT_BAN):
+    MAX_NOTE_LENGTH = 200
+
+    @classmethod
+    def clean_note(cls, note):
+        return " ".join(str(note or "").split())[:cls.MAX_NOTE_LENGTH]
+
+    def set_note(self, user, note, only_if_given=False):
+        """Set the note shown under a user's status; an empty note removes it. Returns
+        False if nothing changed."""
+
+        note = self.clean_note(note)
+        record = self.get_reason_record(user)
+
+        if record is None or (only_if_given and not note) or note == record["note"]:
+            return False
+
+        self.database.set_note(user, record["category"], note)
+        self.database.add_event(user, record["category"], "note", note or "removed")
+        self.refresh_views(force=True)
+        return True
+
+    def get_reason_record(self, user):
+        """The record whose reason the lists show: the leecher one, else the slow one."""
+
+        if self.database is None:
+            return None
+
+        return self.database.get(user, "leecher") or self.database.get(user, "slow")
+
+    def ban_as_leecher(self, user, choice=NEXT_BAN, note=""):
         """Ban by hand the same way as a caught leecher, as the next ban in line, a chosen
         ban (1st, 2nd…) or permanently. Changes the ban of someone already banned. Returns
         a description of the ban, or None if nothing changed."""
@@ -2473,6 +2595,7 @@ class Plugin(BasePlugin):
                 return None
 
             self.ban_permanently([user])
+            self.set_note(user, note, only_if_given=True)
             return "a permanent ban"
 
         record = self.database.get(user, "leecher")
@@ -2503,7 +2626,10 @@ class Plugin(BasePlugin):
             self.database.add_event(user, "leecher", "changed", "Changed by hand to %s" % description)
             self.log("Changed the ban of %s to %s.", (user, description))
         else:
-            self.punish(user, "Banned by hand", "Banned by hand", timed=True, count_in_stats=False, offences=offences)
+            self.punish(user, "Banned by hand", "Banned by hand", timed=True, count_in_stats=False,
+                        offences=offences)
+
+        self.set_note(user, note, only_if_given=True)
 
         self.refresh_views(force=True)
         return description
@@ -2613,10 +2739,11 @@ class Plugin(BasePlugin):
         offences = record["offences"] if record is not None else 0
 
         # Turning a timed ban into a permanent one isn't a new offence
-        self.database.save(user, "leecher", self.PERMANENT_REASON, offences if was_active else offences + 1, None)
-        self.database.add_event(user, "leecher", "caught", self.PERMANENT_REASON)
+        reason = self.PERMANENT_REASON
+        self.database.save(user, "leecher", reason, offences if was_active else offences + 1, None)
+        self.database.add_event(user, "leecher", "caught", reason)
 
-        self.log("%s: %s. Action: %s.", (self.PERMANENT_REASON, user, ", ".join(actions)))
+        self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions)))
 
     @staticmethod
     def format_time(timestamp):
