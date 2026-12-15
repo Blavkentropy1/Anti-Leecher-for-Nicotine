@@ -22,6 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import copy
 import json
 import os
 import re
@@ -38,8 +39,8 @@ from pynicotine.pluginsystem import BasePlugin
 
 
 class BanDatabase:
-    """Remembers who was caught, why, how often and until when. Lives in the plugin
-    folder, so keep anti_leecher.db when replacing the folder with a new version.
+    """Remembers who was caught, why, how often and until when. Lives in the Nicotine+
+    data folder, so replacing the plugin folder with a new version doesn't lose it.
 
     A user can have two records: "leecher" (share checks and bots) and "slow" (speed check)."""
 
@@ -80,6 +81,23 @@ class BanDatabase:
             time REAL NOT NULL,
             PRIMARY KEY (user, path)
         );
+        CREATE TABLE IF NOT EXISTS share_sizes (
+            user TEXT PRIMARY KEY,
+            size REAL NOT NULL,
+            files INTEGER NOT NULL,
+            folders INTEGER NOT NULL,
+            time REAL NOT NULL,
+            private_files INTEGER NOT NULL DEFAULT 0,
+            private_folders INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS seen (
+            user TEXT PRIMARY KEY,
+            outcome TEXT NOT NULL,
+            files INTEGER NOT NULL DEFAULT 0,
+            folders INTEGER NOT NULL DEFAULT 0,
+            time REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS seen_by_time ON seen (time);
         CREATE INDEX IF NOT EXISTS events_by_type ON events (event, category, time);
         PRAGMA user_version = 1;
     """
@@ -95,6 +113,42 @@ class BanDatabase:
             self.connection.execute("PRAGMA journal_mode = WAL")
             self.connection.execute("PRAGMA synchronous = NORMAL")
             self.connection.executescript(self.SCHEMA)
+
+            # Columns added after the share sizes table first appeared
+            columns = {row[1] for row in self.connection.execute("PRAGMA table_info(share_sizes)")}
+
+            for column in ("private_files", "private_folders"):
+                if column not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE share_sizes ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % column)
+
+            # Notes, kept apart from the reason
+            if "note" not in {row[1] for row in self.connection.execute("PRAGMA table_info(bans)")}:
+                self.connection.execute("ALTER TABLE bans ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+
+                # A version that put notes in the reason
+                for prefix in ("Banned by hand: ", "Banned permanently by hand: "):
+                    self.connection.execute(
+                        "UPDATE bans SET note = substr(reason, ?), reason = ? WHERE reason LIKE ? || '%'",
+                        (len(prefix) + 1, prefix[:-2], prefix))
+
+                # Reasons edited by hand with the old Edit Reason… become notes
+                edited = self.connection.execute("""
+                    SELECT bans.user, bans.category, bans.reason,
+                        (SELECT e.reason FROM events e WHERE e.user = bans.user AND e.category = bans.category
+                            AND e.event = 'caught'
+                            ORDER BY e.time DESC LIMIT 1) AS caught_reason
+                    FROM bans WHERE EXISTS (SELECT 1 FROM events e WHERE e.user = bans.user
+                        AND e.category = bans.category AND e.event = 'reason' AND e.reason = bans.reason)
+                """).fetchall()
+
+                for user, category, reason, caught_reason in edited:
+                    if caught_reason:
+                        self.connection.execute(
+                            "UPDATE bans SET note = ?, reason = ? WHERE user = ? AND category = ?",
+                            (reason, caught_reason, user, category))
+
+                self.connection.execute("UPDATE events SET event = 'note' WHERE event = 'reason'")
         except sqlite3.Error:
             self.connection.close()
             raise
@@ -105,6 +159,11 @@ class BanDatabase:
     def get(self, user, category):
         return self.connection.execute(
             "SELECT * FROM bans WHERE user = ? AND category = ?", (user, category)).fetchone()
+
+    def set_note(self, user, category, note):
+        self.changes += 1
+        return self.connection.execute(
+            "UPDATE bans SET note = ? WHERE user = ? AND category = ?", (note, user, category)).rowcount
 
     def is_active(self, user, category):
         record = self.get(user, category)
@@ -123,9 +182,14 @@ class BanDatabase:
             "SELECT * FROM bans WHERE active AND category = ? AND expires_at <= ?", (category, now)).fetchall()
 
     def save(self, user, category, reason, offences, expires_at, banned=True, ignored=True):
+        """Saves a ban. A note the user already has is kept."""
+
         self.changes += 1
         self.connection.execute(
-            "INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "INSERT INTO bans (user, category, reason, offences, expires_at, banned, ignored, active) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (user, category) DO UPDATE SET "
+            "reason = excluded.reason, offences = excluded.offences, expires_at = excluded.expires_at, "
+            "banned = excluded.banned, ignored = excluded.ignored, active = 1",
             (user, category, reason, offences, expires_at, bool(banned), bool(ignored)))
         self.connection.execute("DELETE FROM ended WHERE user = ? AND category = ?", (user, category))
 
@@ -167,6 +231,8 @@ class BanDatabase:
 
             # Files of users who are no longer in the database at all
             execute("DELETE FROM requests WHERE user NOT IN (SELECT user FROM bans)")
+            execute("DELETE FROM share_sizes WHERE user NOT IN (SELECT user FROM bans)")
+            execute("DELETE FROM seen WHERE time < ?", (now - max_age,))
 
             execute("COMMIT")
         except sqlite3.Error:
@@ -198,6 +264,50 @@ class BanDatabase:
         except sqlite3.Error:
             execute("ROLLBACK")
             raise
+
+    def save_outcome(self, user, outcome, files, folders):
+        """The latest result of checking a user, for the statistics."""
+        self.changes += 1
+        self.connection.execute("INSERT OR REPLACE INTO seen VALUES (?, ?, ?, ?, ?)",
+                                (user, outcome, files, folders, time.time()))
+
+    def get_outcome_counts(self, since):
+        return dict(self.connection.execute(
+            "SELECT outcome, COUNT(*) FROM seen WHERE time >= ? GROUP BY outcome", (since,)).fetchall())
+
+    def get_share_patterns(self, since, outcomes, limit=10):
+        """Most common (files, folders, users) among users with these outcomes."""
+        return self.connection.execute(
+            "SELECT files, folders, COUNT(*) AS users FROM seen WHERE time >= ? AND outcome IN (%s) "
+            "GROUP BY files, folders ORDER BY users DESC, files LIMIT ?" % ", ".join("?" * len(outcomes)),
+            (since, *outcomes, limit)).fetchall()
+
+    def clear_outcomes(self):
+        self.changes += 1
+        self.connection.execute("DELETE FROM seen")
+
+    def save_share_size(self, user, size, files, folders, private_files=0, private_folders=0):
+        """size, files and folders are the public part. Locked folders only count as private."""
+        self.changes += 1
+        self.connection.execute(
+            "INSERT OR REPLACE INTO share_sizes (user, size, files, folders, time, private_files, private_folders) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user, size, files, folders, time.time(), private_files, private_folders))
+
+    def get_share_sizes(self, users):
+        """{user: row with size, files, folders and time}, for users whose share list was seen."""
+
+        found = {}
+        users = list(users)
+
+        for start in range(0, len(users), 500):
+            batch = users[start:start + 500]
+
+            for row in self.connection.execute(
+                    "SELECT * FROM share_sizes WHERE user IN (%s)" % ", ".join("?" * len(batch)), batch):
+                found[row["user"]] = row
+
+        return found
 
     def get_requests(self, users):
         """{user: [path, ...]}, most recent first."""
@@ -345,8 +455,9 @@ class UserList:
 
         self.keys = keys
 
-    def build_row(self, user, lines, tooltip=None, status_text=None):
-        """Row with the name, dimmed lines below it and an optional status on the right."""
+    def build_row(self, user, lines, tooltip=None, status_text=None, note=None):
+        """Row with the name, dimmed lines below it, and on the right an optional status
+        with the user's note under it."""
 
         from gi.repository import Gtk, Pango
 
@@ -361,8 +472,18 @@ class UserList:
                 add(details, label)
 
         status = Gtk.Label(label=status_text or "", xalign=1, visible=True)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, visible=True)
+        add(right, status)
+
+        if note:
+            note_label = Gtk.Label(label=note, xalign=1, ellipsize=Pango.EllipsizeMode.END, max_width_chars=40,
+                                   visible=True)
+            note_label.get_style_context().add_class("dim-label")
+            note_label.set_tooltip_text(note)
+            add(right, note_label)
+
         add(box, details)
-        add(box, status)
+        add(box, right)
 
         if tooltip:
             box.set_tooltip_text(tooltip)
@@ -377,6 +498,13 @@ class UserList:
         return "Wanted: %s%s" % (self.plugin.short_path(paths[0]), more)
 
     # Filters #
+
+    def saved_choice(self, name, valid, default):
+        value = self.plugin.settings.get(name, default)
+        return value if value in valid else default
+
+    def save_choice(self, name, value):
+        self.plugin.settings[name] = value
 
     @staticmethod
     def create_combo(box, label, items, active_id, callback):
@@ -402,6 +530,9 @@ class UserList:
         self.popup_menu = UserPopupMenu(self.application, parent=self.list_box, callback=self.on_popup_menu)
         self.popup_menu.add_items(
             ("", None),
+            ("#" + "Recheck", self.on_menu_recheck),
+            ("#" + "Ban as Leecher…", self.on_menu_ban_as_leecher),
+            ("#" + "Add or Edit Note…", self.on_menu_edit_note),
             ("#" + "Ban Permanently", self.on_menu_ban_permanently),
             ("#" + "Unban", self.on_menu_unban),
             ("#" + "Add to Never Ban List", self.on_menu_never_ban)
@@ -440,11 +571,105 @@ class UserList:
         menu.toggle_user_items()
 
         plugin = self.plugin
+        menu.actions["Recheck"].set_enabled(plugin.share_list_hooked)
+        has_record = any(plugin.get_reason_record(name) is not None for name in self.menu_users)
+        menu.actions["Add or Edit Note…"].set_enabled(has_record)
         menu.actions["Ban Permanently"].set_enabled(
             not all(plugin.is_permanently_banned(name) for name in self.menu_users))
         menu.actions["Unban"].set_enabled(any(plugin.is_banned_by_plugin(name) for name in self.menu_users))
         menu.actions["Add to Never Ban List"].set_enabled(
             not all(plugin.is_never_ban(name) for name in self.menu_users))
+
+    def on_menu_recheck(self, *_args):
+        self.plugin.recheck_users(self.menu_users)
+
+    def on_menu_edit_note(self, *_args):
+        from pynicotine.gtkgui.widgets.dialogs import EntryDialog
+
+        users = [user for user in self.menu_users if self.plugin.get_reason_record(user) is not None]
+
+        if not users:
+            return
+
+        record = self.plugin.get_reason_record(users[0])
+        who = users[0] if len(users) == 1 else "these %d users" % len(users)
+
+        EntryDialog(
+            parent=self.parent,
+            title="Note",
+            message="Note for %s, shown under their status on the right. Leave it empty to remove it." % who,
+            default=record["note"],
+            action_button_label="_Save",
+            callback=self.on_edit_note_response,
+            callback_data=users
+        ).present()
+
+    def on_edit_note_response(self, dialog, _response_id, users):
+        note = dialog.get_entry_value()
+
+        for user in users:
+            self.plugin.set_note(user, note)
+
+    def on_menu_ban_as_leecher(self, *_args):
+        self.on_ban_user(None, self.menu_users)
+
+    # "Ban a User…" button #
+
+    def create_ban_button(self):
+        from gi.repository import Gtk
+
+        button = Gtk.Button(label="Ban a User…", visible=True)
+        button.set_tooltip_text("Ban someone by name, the same way as a caught leecher")
+        button.get_style_context().add_class("flat")
+        button.connect("clicked", self.on_ban_user)
+        return button
+
+    def on_ban_user(self, _button, users=()):
+        from pynicotine.gtkgui.widgets.dialogs import EntryDialog
+
+        plugin = self.plugin
+        choices = plugin.get_ban_choices()
+        labels = dict(choices)
+        dialog = EntryDialog(
+            parent=self.parent,
+            title="Ban a User",
+            message="Who do you want to ban, and which ban should it be? Their next ban is picked for "
+                    "you. Choosing a ban for someone who is already banned changes their ban. To ban "
+                    "several people the same way, separate their names with commas. A note is shown "
+                    "under their status.",
+            default=", ".join(users),
+            use_second_entry=True,
+            second_entry_editable=False,
+            second_droplist=[label for _choice, label in choices],
+            second_default=labels[plugin.get_next_ban_choice(users)],
+            action_button_label="_Ban",
+            callback=self.on_ban_user_response,
+            callback_data=dict((label, choice) for choice, label in choices)
+        )
+
+        def on_name_changed(entry):
+            names = [name.strip() for name in entry.get_text().split(",") if name.strip()]
+            dialog.second_entry_combobox.set_text(labels[plugin.get_next_ban_choice(names)])
+
+        dialog.entry_combobox.connect("changed", on_name_changed)
+
+        # Optional note, shown as the reason in the lists
+        from gi.repository import Gtk
+
+        dialog.note_entry = Gtk.Entry(
+            placeholder_text="Note (optional), e.g. alt account of someone", max_length=self.plugin.MAX_NOTE_LENGTH,
+            activates_default=True, visible=True)
+        add(dialog.entry_container, dialog.note_entry)
+        dialog.present()
+
+    def on_ban_user_response(self, dialog, _response_id, choices):
+        choice = choices.get(dialog.get_second_entry_value(), self.plugin.NEXT_BAN)
+        note_entry = getattr(dialog, "note_entry", None)
+        note = note_entry.get_text() if note_entry is not None else ""
+
+        for user in dialog.get_entry_value().split(","):
+            if user.strip():
+                self.plugin.ban_as_leecher(user, choice, note)
 
     def on_menu_ban_permanently(self, *_args):
         self.plugin.ban_permanently(self.menu_users)
@@ -465,9 +690,15 @@ class BanListView(UserList):
 
         super().__init__(plugin, parent, application)
 
-        self.ban_filter = "all"
-        self.ban_number = 0     # 0: any, otherwise 1st, 2nd… ban (the last choice includes higher ones)
-        self.sort_order = "unban"
+        # Remembered between restarts
+        self.sizes = None       # (database changes, {user: share size row})
+        self.ban_filter = self.saved_choice(
+            "list_filter", [item[0] for item in plugin.BAN_FILTERS], "all")
+        # 0: any, otherwise 1st, 2nd… ban (the last choice includes higher ones)
+        self.ban_number = self.saved_choice(
+            "list_ban_number", [item[0] for item in plugin.BAN_NUMBERS], 0)
+        self.sort_order = self.saved_choice(
+            "list_sort", [item[0] for item in plugin.BAN_SORT_ORDERS], "unban")
         self.requests = None    # (database version, {user: [path, ...]})
         self.search_entry.set_placeholder_text("Search names, reasons or files…")
 
@@ -482,6 +713,9 @@ class BanListView(UserList):
         for button in (self.unban_selected, self.unban_all):
             button.get_style_context().add_class("flat")
             add(buttons, button)
+
+        add(buttons, Gtk.Box(hexpand=True, visible=True))
+        add(buttons, self.create_ban_button())
 
         self.list_box.connect(
             "selected-rows-changed",
@@ -517,10 +751,12 @@ class BanListView(UserList):
 
     def on_ban_number(self, combo):
         self.ban_number = int(combo.get_active_id() or 0)
+        self.save_choice("list_ban_number", self.ban_number)
         self.refresh(force=True)
 
     def on_sort_order(self, combo):
         self.sort_order = combo.get_active_id() or "unban"
+        self.save_choice("list_sort", self.sort_order)
         self.refresh(force=True)
 
     def get_filtered_records(self, all_records):
@@ -559,6 +795,7 @@ class BanListView(UserList):
         # Also called for the button that was turned off
         if button.get_active():
             self.ban_filter = ban_filter
+            self.save_choice("list_filter", ban_filter)
             self.refresh(force=True)
 
     def on_unban_selected(self, _button):
@@ -634,11 +871,18 @@ class BanListView(UserList):
             self.requests = (version, plugin.database.get_requests({record["user"] for record in all_records}))
 
         requests = self.requests[1]
+
+        if self.sizes is None or self.sizes[0] != plugin.database.changes:
+            self.sizes = (plugin.database.changes,
+                          plugin.database.get_share_sizes({record["user"] for record in all_records}))
+
+        sizes = self.sizes[1]
         search = self.get_search_text()
 
         if search:
             records = [record for record in records
-                       if self.matches(search, (record["user"], record["reason"], *requests.get(record["user"], ())))]
+                       if self.matches(search, (record["user"], record["reason"], record["note"],
+                                                *requests.get(record["user"], ())))]
 
         if search or self.ban_number:
             self.unban_all.set_label("Unban All Shown…")
@@ -652,7 +896,10 @@ class BanListView(UserList):
 
         self.summary.set_label(summary_text)
         keys = [(record["user"], record["category"], record["reason"], record["offences"],
-                 tuple(requests.get(record["user"], ())), record["banned_at"]) for record in records]
+                 tuple(requests.get(record["user"], ())), record["banned_at"],
+                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None,
+                 record["note"])
+                for record in records]
 
         if keys != self.keys:
             self.update_rows(keys)
@@ -662,7 +909,11 @@ class BanListView(UserList):
 
     def create_row(self, key):
         plugin = self.plugin
-        user, _category, reason, offences, paths, banned_at = key
+        user, _category, reason, offences, paths, banned_at, shared_size, note = key
+
+        if shared_size is not None:
+            # Also for bans from before the size was known, once you browse them
+            reason = "%s · %s" % (reason, shared_size)
 
         if offences > 1:
             reason = "%s ban · %s" % (plugin.ordinal(offences), reason)
@@ -675,7 +926,7 @@ class BanListView(UserList):
         if paths:
             tooltip = "Files %s wanted, most recent first:\n%s" % (user, "\n".join(paths))
 
-        return self.build_row(user, (reason, self.wanted_line(paths)), tooltip)
+        return self.build_row(user, (reason, self.wanted_line(paths)), tooltip, note=note)
 
 
 class HistoryView(UserList):
@@ -683,7 +934,8 @@ class HistoryView(UserList):
     and when they were unbanned."""
 
     MAX_LISTED = 500
-    EVENT_NAMES = {"caught": "Caught", "unbanned": "Unbanned", "reformed": "Started sharing"}
+    EVENT_NAMES = {"caught": "Caught", "unbanned": "Unbanned", "reformed": "Started sharing",
+                   "changed": "Ban changed", "note": "Note"}
 
     def __init__(self, plugin, parent, application):
         from gi.repository import Gtk
@@ -691,9 +943,14 @@ class HistoryView(UserList):
         super().__init__(plugin, parent, application)
 
         self.loaded = None      # (database changes, search text, files shown, filters) the rows are from
-        self.status_filter = "all"
-        self.ban_number = 0     # 0: any, otherwise caught once, twice… (the last choice includes more)
-        self.sort_order = "recent"
+        # Remembered between restarts
+        self.status_filter = self.saved_choice(
+            "history_filter", [item[0] for item in plugin.HISTORY_FILTERS], "all")
+        # 0: any, otherwise caught once, twice… (the last choice includes more)
+        self.ban_number = self.saved_choice(
+            "history_ban_number", [item[0] for item in plugin.BAN_NUMBERS], 0)
+        self.sort_order = self.saved_choice(
+            "history_sort", [item[0] for item in plugin.HISTORY_SORT_ORDERS], "recent")
         self.search_entry.set_placeholder_text("Search names, reasons or files…")
 
         filter_box = Gtk.Box(spacing=18, visible=True)
@@ -713,8 +970,17 @@ class HistoryView(UserList):
             str(self.ban_number), self.on_ban_number)
         self.create_combo(combo_box, "Sort by:", plugin.HISTORY_SORT_ORDERS, self.sort_order, self.on_sort_order)
 
+        self.scrolled_window.get_style_context().add_class("border-bottom")
+        buttons = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6, visible=True)
+        add(buttons, Gtk.Box(hexpand=True, visible=True))
+        add(buttons, self.create_ban_button())
+
+        frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
+        add(frame_box, self.scrolled_window)
+        add(frame_box, buttons)
+
         for widget in (self.heading, self.summary, self.search_entry, filter_box, combo_box,
-                       Gtk.Frame(child=self.scrolled_window, visible=True)):
+                       Gtk.Frame(child=frame_box, visible=True)):
             add(self.widget, widget)
 
         self.refresh(force=True)
@@ -723,14 +989,17 @@ class HistoryView(UserList):
         # Also called for the button that was turned off
         if button.get_active():
             self.status_filter = status_filter
+            self.save_choice("history_filter", status_filter)
             self.refresh(force=True)
 
     def on_ban_number(self, combo):
         self.ban_number = int(combo.get_active_id() or 0)
+        self.save_choice("history_ban_number", self.ban_number)
         self.refresh(force=True)
 
     def on_sort_order(self, combo):
         self.sort_order = combo.get_active_id() or "recent"
+        self.save_choice("history_sort", self.sort_order)
         self.refresh(force=True)
 
     def get_status(self, record):
@@ -803,6 +1072,7 @@ class HistoryView(UserList):
         records = database.get_history()
         requests = database.get_requests({record["user"] for record in records}) if show_files else {}
         users = {record["user"] for record in records}
+        sizes = database.get_share_sizes(users)
 
         self.heading.set_markup("<big><b>%d</b></big> users in history" % len(users))
 
@@ -821,7 +1091,7 @@ class HistoryView(UserList):
         if search:
             records = [record for record in records
                        if self.matches(search, (record["user"], record["reason"], record["unban_reason"],
-                                                *requests.get(record["user"], ())))]
+                                                record["note"], *requests.get(record["user"], ())))]
 
         days = plugin.settings["forget_days"]
         summary = ("Users are forgotten %d days after their last ban ended." % days if days
@@ -837,7 +1107,10 @@ class HistoryView(UserList):
         keys = [(record["user"], record["category"], record["reason"], record["offences"],
                  bool(record["active"]), record["expires_at"], record["times"], record["last_caught"],
                  record["unbanned_at"], record["unban_reason"], record["ended_at"],
-                 tuple(requests.get(record["user"], ()))) for record in records]
+                 tuple(requests.get(record["user"], ())),
+                 plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None,
+                 record["note"])
+                for record in records]
 
         if keys != self.keys:
             self.update_rows(keys)
@@ -845,7 +1118,10 @@ class HistoryView(UserList):
     def create_row(self, key):
         plugin = self.plugin
         (user, category, reason, _offences, active, expires_at, times, last_caught, unbanned_at,
-         unban_reason, ended_at, paths) = key
+         unban_reason, ended_at, paths, shared_size, note) = key
+
+        if shared_size is not None:
+            reason = "%s · %s" % (reason, shared_size)
 
         kind = "Slow user" if category == "slow" else "Leecher"
         caught = "%s · caught %s" % (kind, "once" if times <= 1 else "%d times" % times)
@@ -876,7 +1152,386 @@ class HistoryView(UserList):
         if paths:
             tooltip += "\n\nFiles wanted, most recent first:\n" + "\n".join(paths)
 
-        return self.build_row(user, lines, tooltip.strip() or None)
+        return self.build_row(user, lines, tooltip.strip() or None, note=note)
+
+
+class StatsView:
+    """What happened to everyone who requested files: one bar split by result, the figures
+    beside it, and the share counts suspicious users had."""
+
+    RANGES = (("today", "Today"), ("week", "7 days"), ("month", "30 days"), ("all", "All time"))
+
+    # Results in a fixed order, each with its own color for light and dark themes
+    # (categorical palette, checked for color blindness and contrast)
+    OUTCOMES = (
+        ("sharer", "Sharers", "#257de0", "#338ced"),
+        ("leecher", "Leechers", "#f47230", "#e76624"),
+        ("private", "Mostly private", "#00b894", "#00a888"),
+        ("spoofed", "Spoofed", "#f2a600", "#d28e05"),
+        ("suspicious", "Suspicious shares", "#ee7fac", "#e24d8b"),
+        ("bot", "Bots", "#008a17", "#0aac23"),
+    )
+    # Share counts are listed for every result but sharers
+    PATTERN_OUTCOMES = ("leecher", "private", "spoofed", "suspicious", "bot")
+    BAR_HEIGHT = 28
+    GAP = 2         # between segments, in the background color
+    RADIUS = 4      # rounded outer ends
+
+    def __init__(self, plugin, parent):
+        from gi.repository import Gtk
+
+        self.plugin = plugin
+        self.parent = parent
+        self.loaded = None
+        self.counts = []        # [(outcome, label, light color, dark color, users)]
+        self.spans = []         # [(start x, end x, label, users)] of the drawn segments
+        self.range = plugin.settings.get("stats_range", "week")
+
+        if self.range not in dict(self.RANGES):
+            self.range = "week"
+
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
+        self.heading = Gtk.Label(xalign=0, wrap=True, visible=True)
+        self.summary = Gtk.Label(xalign=0, wrap=True, visible=True)
+        self.summary.get_style_context().add_class("dim-label")
+
+        range_box = Gtk.Box(spacing=18, visible=True)
+        radio_class = Gtk.CheckButton if Gtk.get_major_version() >= 4 else Gtk.RadioButton
+        group = None
+
+        for range_id, label in self.RANGES:
+            radio = radio_class(group=group, label=label, visible=True)
+            radio.set_active(range_id == self.range)
+            radio.connect("toggled", self.on_range, range_id)
+            group = group or radio
+            add(range_box, radio)
+
+        self.bar = Gtk.DrawingArea(hexpand=True, has_tooltip=True, visible=True)
+        self.bar.set_size_request(-1, self.BAR_HEIGHT)
+
+        if Gtk.get_major_version() >= 4:
+            self.bar.set_draw_func(lambda _area, cr, width, height: self.draw_bar(cr, width, height))
+        else:
+            self.bar.connect("draw", lambda area, cr: self.draw_bar(
+                cr, area.get_allocated_width(), area.get_allocated_height()))
+
+        self.bar.connect("query-tooltip", self.on_query_tooltip)
+
+        # The figures for each part, which also tell the parts apart without color
+        self.legend = Gtk.Grid(column_spacing=18, row_spacing=6, visible=True)
+        self.legend_labels = {}
+
+        for row, (outcome, label, light, dark) in enumerate(self.OUTCOMES):
+            swatch = Gtk.DrawingArea(valign=Gtk.Align.CENTER, visible=True)
+            swatch.set_size_request(12, 12)
+            colors = (light, dark)
+
+            if Gtk.get_major_version() >= 4:
+                swatch.set_draw_func(lambda area, cr, width, height, colors=colors:
+                                     self.draw_swatch(area, cr, width, height, colors))
+            else:
+                swatch.connect("draw", lambda area, cr, colors=colors: self.draw_swatch(
+                    area, cr, area.get_allocated_width(), area.get_allocated_height(), colors))
+
+            name = Gtk.Label(label=label, xalign=0, visible=True)
+            users = Gtk.Label(xalign=1, visible=True)
+            share = Gtk.Label(xalign=1, visible=True)
+            share.get_style_context().add_class("dim-label")
+            self.legend_labels[outcome] = (users, share)
+
+            for column, widget in enumerate((swatch, name, users, share)):
+                self.legend.attach(widget, column, row, 1, 1)
+
+        patterns_heading = Gtk.Label(label="Share counts of everyone but sharers", xalign=0,
+                                     margin_top=12, visible=True)
+        patterns_heading.get_style_context().add_class("heading")
+        self.patterns = Gtk.Label(xalign=0, wrap=True, selectable=True, visible=True)
+
+        reset_button = Gtk.Button(label="Reset Statistics…", halign=Gtk.Align.START, margin_top=12, visible=True)
+        reset_button.connect("clicked", self.on_reset)
+
+        for widget in (self.heading, self.summary, range_box, self.bar, self.legend, patterns_heading,
+                       self.patterns, reset_button):
+            add(self.widget, widget)
+
+        self.refresh(force=True)
+
+    # Colors #
+
+    def is_dark(self):
+        """True if the theme has light text on a dark background."""
+
+        try:
+            color = self.bar.get_color()                                     # GTK 4.10+
+        except AttributeError:
+            color = self.bar.get_style_context().get_color(self.bar.get_state_flags())
+
+        return (0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue) > 0.5
+
+    @staticmethod
+    def hex_to_rgb(value):
+        return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+    def draw_swatch(self, _area, cr, width, height, colors):
+        cr.set_source_rgb(*self.hex_to_rgb(colors[1] if self.is_dark() else colors[0]))
+        self.rounded_rectangle(cr, 0, 0, width, height, 2, True, True)
+        cr.fill()
+
+    @staticmethod
+    def rounded_rectangle(cr, x, y, width, height, radius, round_start, round_end):
+        import math
+
+        radius = min(radius, width / 2, height / 2)
+        start = radius if round_start else 0
+        end = radius if round_end else 0
+
+        cr.new_sub_path()
+        cr.move_to(x + start, y)
+        cr.line_to(x + width - end, y)
+
+        if end:
+            cr.arc(x + width - end, y + end, end, -math.pi / 2, 0)
+            cr.line_to(x + width, y + height - end)
+            cr.arc(x + width - end, y + height - end, end, 0, math.pi / 2)
+        else:
+            cr.line_to(x + width, y)
+            cr.line_to(x + width, y + height)
+
+        cr.line_to(x + start, y + height)
+
+        if start:
+            cr.arc(x + start, y + height - start, start, math.pi / 2, math.pi)
+            cr.line_to(x, y + start)
+            cr.arc(x + start, y + start, start, math.pi, 3 * math.pi / 2)
+        else:
+            cr.line_to(x, y)
+
+        cr.close_path()
+
+    def draw_bar(self, cr, width, height):
+        self.spans = []
+        parts = [part for part in self.counts if part[4]]
+        total = sum(part[4] for part in parts)
+
+        if not total:
+            return
+
+        dark = self.is_dark()
+        available = width - self.GAP * (len(parts) - 1)
+        x = 0.0
+
+        for index, (_outcome, label, light, dark_color, users) in enumerate(parts):
+            part_width = max(available * users / total, 1.0)
+            cr.set_source_rgb(*self.hex_to_rgb(dark_color if dark else light))
+            self.rounded_rectangle(cr, x, 0, part_width, height, self.RADIUS, index == 0, index == len(parts) - 1)
+            cr.fill()
+            self.spans.append((x, x + part_width + self.GAP, label, users))
+            x += part_width + self.GAP
+
+    def on_query_tooltip(self, _widget, pos_x, _pos_y, _keyboard_mode, tooltip):
+        total = sum(part[4] for part in self.counts)
+
+        for start, end, label, users in self.spans:
+            if start <= pos_x < end:
+                tooltip.set_text("%s: %d user%s (%s)" % (label, users, "" if users == 1 else "s",
+                                                         self.format_percent(users, total)))
+                return True
+
+        return False
+
+    @staticmethod
+    def format_percent(part, total):
+        if not total:
+            return "0%"
+
+        percent = 100.0 * part / total
+        return "%.1f%%" % percent if 0 < percent < 10 else "%d%%" % round(percent)
+
+    # Data #
+
+    def get_since(self):
+        now = time.time()
+
+        if self.range == "today":
+            local = time.localtime(now)
+            return time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1))
+
+        return {"week": now - 7 * 86400, "month": now - 30 * 86400}.get(self.range, 0)
+
+    def on_range(self, button, range_id):
+        if button.get_active():
+            self.range = range_id
+            self.plugin.settings["stats_range"] = range_id
+            self.refresh(force=True)
+
+    def on_reset(self, _button):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        OptionDialog(
+            parent=self.parent,
+            title="Reset Statistics",
+            message="Forget the results of every user checked so far? Bans and history are kept.",
+            destructive_response_id="ok",
+            callback=self.on_reset_response
+        ).present()
+
+    def on_reset_response(self, *_args):
+        if self.plugin.database is not None:
+            self.plugin.database.clear_outcomes()
+            self.refresh(force=True)
+
+    def refresh(self, force=False):
+        plugin = self.plugin
+        database = plugin.database
+
+        if database is None or (not force and not self.widget.get_mapped()):
+            return
+
+        state = (database.changes, self.range, plugin.settings["record_stats"])
+
+        if state == self.loaded and not force:
+            return
+
+        self.loaded = state
+        since = self.get_since()
+        found = database.get_outcome_counts(since)
+        self.counts = [(outcome, label, light, dark, found.get(outcome, 0))
+                       for outcome, label, light, dark in self.OUTCOMES]
+        total = sum(part[4] for part in self.counts)
+
+        self.heading.set_markup("<big><b>%d</b></big> user%s checked" % (total, "" if total == 1 else "s"))
+
+        if not plugin.settings["record_stats"]:
+            self.summary.set_label("Statistics are turned off (Other page, shown with Advanced).")
+        elif not total:
+            self.summary.set_label("Nobody has been checked in this time yet.")
+        else:
+            self.summary.set_label("Each user counts once, with the result of their latest check.")
+
+        for outcome, _label, _light, _dark, users in self.counts:
+            users_label, share_label = self.legend_labels[outcome]
+            users_label.set_label(str(users))
+            share_label.set_label(self.format_percent(users, total))
+
+        self.patterns.set_markup(self.share_counts_markup(since))
+
+        self.bar.queue_draw()
+
+    def share_counts_markup(self, since):
+        """The most common share counts for each result but sharers, most common first."""
+
+        from html import escape
+
+        groups = []
+        labels = {outcome: label for outcome, label, _light, _dark in self.OUTCOMES}
+
+        for outcome in self.PATTERN_OUTCOMES:
+            rows = self.plugin.database.get_share_patterns(since, (outcome,))
+
+            if rows:
+                groups.append("<b>%s</b>\n%s" % (escape(labels[outcome]), "\n".join(
+                    "%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
+                                                          "" if row["users"] == 1 else "s")
+                    for row in rows)))
+
+        return "\n\n".join(groups) or "None yet."
+
+
+class FreeFolderPicker:
+    """The folders you share as a tree, with a tick box on each. Subfolders are read from
+    disk when a folder is opened. Ticking changes the Free folders entries kept here."""
+
+    FREE, PARTLY, NAME, VIRTUAL, REAL = range(5)
+
+    def __init__(self, plugin, shares, entries):
+        from gi.repository import Gtk
+
+        self.plugin = plugin
+        self.entries = [entry.strip() for entry in entries if entry.strip()]
+        self.store = Gtk.TreeStore(bool, bool, str, str, str)
+        self.view = Gtk.TreeView(model=self.store, headers_visible=False, visible=True)
+
+        toggle = Gtk.CellRendererToggle()
+        toggle.connect("toggled", self.on_toggled)
+        text = Gtk.CellRendererText()
+        column = Gtk.TreeViewColumn()
+        column.pack_start(toggle, False)
+        column.add_attribute(toggle, "active", self.FREE)
+        column.add_attribute(toggle, "inconsistent", self.PARTLY)
+        column.pack_start(text, True)
+        column.add_attribute(text, "text", self.NAME)
+        self.view.append_column(column)
+        self.view.connect("test-expand-row", self.on_expand)
+
+        self.widget = Gtk.ScrolledWindow(child=self.view, min_content_height=320, min_content_width=440,
+                                         hexpand=True, vexpand=True, visible=True)
+
+        for name, path in shares:
+            self.add_folder(None, "%s  (%s)" % (name, path), name, path)
+
+        self.refresh()
+
+    def add_folder(self, parent_iter, label, virtual_path, real_path):
+        iterator = self.store.append(parent_iter, [False, False, label, virtual_path, real_path])
+        # Empty row, so the folder gets an arrow. Its subfolders are read when it's opened.
+        self.store.append(iterator, [False, False, "", "", ""])
+
+    @staticmethod
+    def list_subfolders(path):
+        try:
+            with os.scandir(path) as entries:
+                names = [entry.name for entry in entries
+                         if not entry.name.startswith(".") and entry.is_dir()]
+        except OSError:
+            return []
+
+        return sorted(names, key=str.casefold)
+
+    def on_expand(self, _view, iterator, _path):
+        store = self.store
+        child = store.iter_children(iterator)
+
+        if child is None or store.get_value(child, self.VIRTUAL):
+            return False    # read already
+
+        virtual_path = store.get_value(iterator, self.VIRTUAL)
+        real_path = store.get_value(iterator, self.REAL)
+        names = self.list_subfolders(real_path)
+
+        for name in names:
+            self.add_folder(iterator, name, virtual_path + "/" + name, os.path.join(real_path, name))
+
+        store.remove(child)
+        self.refresh()
+        return not names    # nothing inside, so don't open it
+
+    def on_toggled(self, _renderer, path):
+        iterator = self.store.get_iter_from_string(str(path))
+        self.entries = self.plugin.set_folder_free(
+            self.entries, self.store.get_value(iterator, self.VIRTUAL),
+            self.store.get_value(iterator, self.REAL), not self.store.get_value(iterator, self.FREE))
+        self.refresh()
+
+    def refresh(self, iterator=None):
+        plugin = self.plugin
+        iterator = self.store.get_iter_first() if iterator is None else iterator
+
+        while iterator is not None:
+            virtual_path = self.store.get_value(iterator, self.VIRTUAL)
+
+            if virtual_path:
+                real_path = self.store.get_value(iterator, self.REAL)
+                partly = any(plugin.entry_inside(entry, virtual_path, real_path) for entry in self.entries)
+                self.store.set_value(iterator, self.FREE, plugin.is_free_file(virtual_path, real_path,
+                                                                              self.entries))
+                self.store.set_value(iterator, self.PARTLY, partly)
+
+                child = self.store.iter_children(iterator)
+
+                if child is not None:
+                    self.refresh(child)
+
+            iterator = self.store.iter_next(iterator)
 
 
 class SettingsForm:
@@ -892,6 +1547,8 @@ class SettingsForm:
         self.stack = None
         self.view = None        # detected users
         self.history = None
+        self.stats = None
+        self.settings_check = None
         self.set_baseline()
 
     def read(self, name):
@@ -963,7 +1620,10 @@ class SettingsForm:
         if force or (self.layout is not None and self.layout.get_mapped()):
             self.sync()
 
-        for view in (self.view, self.history):
+        if self.settings_check is not None and (force or (self.layout is not None and self.layout.get_mapped())):
+            self.plugin.update_settings_check(self)
+
+        for view in (self.view, self.history, self.stats):
             if view is not None:
                 view.refresh(force)
 
@@ -1258,15 +1918,18 @@ class Plugin(BasePlugin):
     DURATION_UNITS = {"m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
 
     # Side menu of the settings dialog. Options missing here end up under "Other".
+    # Pages of the settings. Every option is on one page only. The pages in ADVANCED_PAGES
+    # are only shown when "Advanced settings" is turned on at the bottom of the side menu.
     SETTINGS_PAGES = (
-        ("General", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
-                     "auto_unban", "save_requests", "main_tab")),
+        ("Basics", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
+                    "auto_unban", "check_all_users", "recheck_hours",
+                    "enable_sus_detector", "sus_pattern_1000_50", "send_message_to_leechers", "message")),
+        ("Lists", ("never_ban", "permanent_bans", "free_folders")),
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
                        "leech_repeat_lengths", "forget_days")),
-        ("Never ban", ("never_ban", "never_ban_removed")),
-        ("Permanent bans", ("permanent_bans",)),
-        ("Message", ("send_message_to_leechers", "open_private_chat", "message")),
-        ("Suspicious shares", ("enable_sus_detector", "sus_pattern_1000_50", "sus_divisible_by_25",
+        ("Share checks", ("spoof_percent", "size_check", "size_min_gb", "size_check_timeout",
+                          "ban_no_share_list", "size_check_upto_files", "size_check_upto_folders")),
+        ("Suspicious shares", ("sus_double_check", "sus_divisible_by_25",
                                "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
                                "sus_custom_patterns")),
         ("Bots", ("sus_username_u13", "bot_username_prefixes", "bot_username_patterns")),
@@ -1274,59 +1937,174 @@ class Plugin(BasePlugin):
                         "speed_period", "speed_period_unit", "speed_require_threshold", "speed_min_downloads",
                         "speed_min_size", "speed_min_size_unit", "speed_unban", "speed_unban_time",
                         "speed_unban_unit", "speed_send_message", "speed_message")),
-        ("Detected users", ("detected_leechers",)),
+        ("Other", ("quiet_log", "record_stats", "save_requests", "main_tab", "never_ban_removed", "open_private_chat")),
+        ("Detected users", ()),
         ("History", ()),
+        ("Statistics", ()),
     )
 
     # Headings shown above these options, to split up long pages
+    # Options kept in the settings but not shown: the plugin keeps the list of detected
+    # leechers up to date by itself, and the detected users page manages it
+    HIDDEN_OPTIONS = ("detected_leechers",)
+
+    # Checking every new user and the size band both deal with users who meet the
+    # minimums, so only one of them can be used
+    SIZE_BAND_OPTIONS = ("size_check_upto_files", "size_check_upto_folders")
+
+    # Notes shown below these options
+    SETTINGS_NOTES = {
+        "check_all_users": "Anti-Leecher downloads the share list of everyone who meets your "
+                           "minimums and checks it while they download. Only public files count, "
+                           "so users who share mostly locked (private) folders are banned, and so"
+                           " are users whose share list has far fewer files than they claim "
+                           "(spoofing). Only one of this and \"Users who meet the minimums\" (Share"
+                           " checks page, shown with Advanced) can be in use, since both deal "
+                           "with users who pass your minimums. Set both numbers there to 0 to "
+                           "check every new user instead.",
+        "leech_unban_unit": "Bots and suspicious shares are always banned forever.",
+        "forget_days": "Forgetting someone deletes them from History, along with the files they "
+                       "asked for and how much they share. If they leech again, it counts as "
+                       "their 1st ban. People who are banned right now are never forgotten. The "
+                       "totals on Detected users still count them, and Statistics also only keeps"
+                       " this many days. This works even with the ban timer off, since bans still"
+                       " end when you unban someone or they start sharing enough.",
+        "leech_repeat_lengths": "Example: 7d, 30d, 90d means 7 days the 2nd time, 30 days the 3rd"
+                                " time, and 90 days every time after that. Add permanent at the "
+                                "end to ban them forever after that instead. Use m for minutes, h"
+                                " for hours, d for days and w for weeks. It starts over once they"
+                                " share enough.",
+        "size_check_upto_folders": "Users who meet your minimums but have fewer files or folders "
+                                   "than these numbers get their share list downloaded, and are "
+                                   "banned if they share less than the GB set above. With the GB "
+                                   "at 0 this does nothing. Not available while every new user is"
+                                   " checked; turn that off on the Basics page to use this.",
+        "recheck_hours": "Catches people who pass and then remove their shares while Nicotine+ keeps "
+                         "running. Their numbers are checked again (and their share list, if every new "
+                         "user is checked), which they don't notice.",
+        "ban_no_share_list": "Fake clients often never send their share list. Since they can already "
+                             "download from you, the connection works, so a missing share list is a "
+                             "warning sign. Honest users can miss it now and then, e.g. if they go offline, "
+                             "so they get your normal timed ban and are checked again after it.",
+        "quiet_log": "Leaves out the lines about users who pass the checks and checks that are still under "
+                     "way, so the bans are easy to find. The result of every check that ends in a ban or an "
+                     "unban is still logged.",
+        "auto_unban": "This lifts the ban, ignore and IP block Anti-Leecher made. It doesn't "
+                      "happen on a schedule: their share counts are only checked when Nicotine+ "
+                      "gets new numbers for them, such as when you browse their shares, use "
+                      "Recheck, or the Soulseek server sends them. While someone is banned, their"
+                      " download attempts are turned away before Anti-Leecher sees them, so most "
+                      "leechers are checked again when their ban ends and they try to download. "
+                      "Permanent bans are never lifted this way.",
+        "spoof_percent": "Their claimed numbers come from the Soulseek server. Example: with 50, "
+                         "someone who claims 2000 files but whose share list has only 900 is "
+                         "banned. Only checked when their share list is downloaded.",
+        "size_min_gb": "This lets people under your minimums through if they share big files. Set"
+                       " it to 0 if your file and folder minimums should always win.",
+        "sus_double_check": "Their share list is downloaded to check their real numbers first. If"
+                            " it doesn't arrive in the time set on the Share checks page, they're"
+                            " banned anyway.",
+        "ban_circumvention": "Fake clients often add a file or two to get past the check.",
+        "free_folders": "Write the folder's name as other users see it (the name in Nicotine+'s"
+                        " Shares settings, e.g. Books), or its full path on your computer (e.g. "
+                        "/data/books). Subfolders are free too. Example: add Books, and someone "
+                        "who only takes PDFs from Books is never checked, but as soon as they ask "
+                        "for something from another folder, such as Music, they're checked as usual."
+                        " To keep a folder inside a free one checked, add it with ! in front "
+                        "(e.g. !Books/Private). Choose from Your Shares… does all this for you with"
+                        " tick boxes. The speed check on the Slow users page still applies.",
+    }
+
     SETTINGS_HEADINGS = {
+        "num_files": "Minimum shares",
+        "ban_leechers": "What happens to leechers",
+        "leech_unban": "Ban length",
+        "leech_escalate": "Repeat leechers",
+        "forget_days": "Forgetting users",
+        "auto_unban": "Checks",
+        "enable_sus_detector": "Suspicious shares",
+        "send_message_to_leechers": "Message",
+        "never_ban": "Never ban",
+        "permanent_bans": "Permanent bans",
+        "free_folders": "Free folders",
         "speed_require_threshold": "Threshold",
         "speed_unban": "Unban and message",
+        "spoof_percent": "Spoofing",
+        "size_check": "Share size",
+        "size_check_upto_files": "Users who meet the minimums",
     }
+
+    ADVANCED_PAGES = ("Share checks", "Suspicious shares", "Bots", "Slow users", "Other")
+    FIRST_SETTINGS_PAGE = "Basics"
+    BACKUP_PAGE = "Other"       # export and import
 
     # The tab in the main window starts with the list of detected users
     LIST_PAGE = "Detected users"
     HISTORY_PAGE = "History"
-    LIST_PAGES = (LIST_PAGE, HISTORY_PAGE)
+    STATS_PAGE = "Statistics"
+    LIST_PAGES = (LIST_PAGE, HISTORY_PAGE, STATS_PAGE)
     # Settings pages without the last two (detected users and history), which come first in the tab
-    TAB_PAGES = ((LIST_PAGE, ()), (HISTORY_PAGE, ()), *SETTINGS_PAGES[:-2], ("Edit list", ("detected_leechers",)))
+    TAB_PAGES = ((LIST_PAGE, ()), (HISTORY_PAGE, ()), (STATS_PAGE, ()), *SETTINGS_PAGES[:-3])
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
         self.settings = {
-            "message": "Please consider not being a leecher. Thanks",
+            "message": "Sorry, you need to share at least %files% files in %folders% folders to download from me. "
+                       "Please share more and try again later.",
             "open_private_chat": False,
-            "num_files": 1010,
-            "num_folders": 51,
+            "num_files": 1000,
+            "num_folders": 50,
             "send_message_to_leechers": False,
             "ban_leechers": True,
             "ignore_leechers": True,
-            "ban_block_ip": False,
+            "ban_block_ip": True,
             "enable_sus_detector": True,
             "sus_pattern_1000_50": True,
             "sus_custom_patterns": [],
             "sus_divisible_by_25": False,
-            "sus_more_folders_than_files": False,
+            "sus_more_folders_than_files": True,
             "ban_circumvention": True,
             "circumvention_window": 10,
-            "sus_username_u13": False,
-            "bot_username_prefixes": [],
+            "sus_username_u13": True,
+            "bot_username_prefixes": ["slsk-"],
             "bot_username_patterns": [],
             "auto_unban": True,
             "save_requests": True,
             "main_tab": True,
             "detected_leechers": [],
-            "leech_unban": False,
-            "leech_unban_time": "6",
+            "leech_unban": True,
+            "leech_unban_time": "1",
             "leech_unban_unit": "Hours",
             "leech_ban_expiry": [],  # only read once, to move old timers to the database
-            "leech_escalate": False,
-            "leech_repeat_lengths": "24h, 7d, permanent",
+            # Filter and sort choices of the detected users and history lists (not shown as options)
+            "show_advanced": False,
+            "record_stats": True,
+            "quiet_log": False,
+            "recheck_hours": 24,
+            "ban_no_share_list": False,
+            "stats_range": "week",
+            "list_filter": "all",
+            "list_ban_number": 0,
+            "list_sort": "unban",
+            "history_filter": "all",
+            "history_ban_number": 0,
+            "history_sort": "recent",
+            "leech_escalate": True,
+            "leech_repeat_lengths": "7d, 30d, 90d",
             "forget_days": 90,
             "never_ban": [],
             "never_ban_removed": False,
             "permanent_bans": [],
+            "free_folders": [],
+            "size_check": False,
+            "check_all_users": True,
+            "spoof_percent": 50,
+            "sus_double_check": True,
+            "size_min_gb": 0,
+            "size_check_timeout": 60,
+            "size_check_upto_files": 0,
+            "size_check_upto_folders": 0,
 
             # Minimum speed check
             "speed_ban": False,
@@ -1347,73 +2125,153 @@ class Plugin(BasePlugin):
             "speed_message": "Your download speed is too low, you have been temporarily banned. Please try again later."
         }
 
+        # Nicotine+ puts the saved settings in later, so these are the defaults
+        self.default_settings = copy.deepcopy(self.settings)
+
         self.commands = {
             "al": {
                 "aliases": ["antileecher"],
                 "callback": self.al_command,
-                "description": "Anti-Leecher: show status, why a user was caught, unban or never ban them",
-                "parameters": ["<status|why|unban|never>", "[user]"]
+                "description": "Anti-Leecher: show status, why a user was caught, ban as a leecher, ban "
+                               "permanently, unban or never ban them",
+                "parameters": ["<status|why|recheck|leech|ban|unban|never>", "[user]"]
             }
         }
 
         self.metasettings = {
             "message": {
-                "description": ("Private chat message to send to leechers. Each line is sent as a separate "
-                                "message, too many lines may get you temporarily banned for spam!"),
+                "description": "Message to send to leechers. %files% and %folders% are replaced "
+                               "with your minimums. Each line is sent as a separate message, and "
+                               "too many lines may get you temporarily banned for spam.",
                 "type": "textview"
             },
             "open_private_chat": {
-                "description": "Open chat tabs when sending private messages",
+                "description": "Open a chat tab when a message is sent to a leecher or slow user",
                 "type": "bool"
             },
             "num_files": {"description": "Minimum shared files", "type": "int", "minimum": 0},
             "num_folders": {"description": "Minimum shared folders", "type": "int", "minimum": 1},
-            "send_message_to_leechers": {"description": "Send PM to leechers", "type": "bool"},
-            "ban_leechers": {"description": "Ban leechers", "type": "bool"},
-            "ignore_leechers": {"description": "Ignore leechers", "type": "bool"},
-            "ban_block_ip": {"description": "Block leecher IP", "type": "bool"},
+            "send_message_to_leechers": {"description": "Send leechers a private message telling "
+                                                        "them why", "type": "bool"},
+            "ban_leechers": {"description": "Ban leechers (they can't download from you)", "type": "bool"},
+            "ignore_leechers": {"description": "Ignore leechers (hide their chat messages and "
+                                               "don't answer their searches)", "type": "bool"},
+            "ban_block_ip": {"description": "Block leechers' IP address (also stops other "
+                                            "accounts on the same connection)", "type": "bool"},
             "auto_unban": {
-                "description": "Automatically unban/unignore detected leechers when they start sharing enough",
+                "description": "Unban leechers early if they start sharing enough",
                 "type": "bool"
             },
             "leech_unban": {
-                "description": "Only ban/ignore leechers for a set amount of time (not bots or suspicious patterns)",
+                "description": "Unban leechers after a while (off = banned forever)",
                 "type": "bool"
             },
-            "leech_unban_time": {"description": "Leecher ban length:", "type": "string"},
+            "leech_unban_time": {"description": "Ban them for (0 = forever):", "type": "string"},
             "leech_unban_unit": {
-                "description": "Time unit:",
+                "description": "Minutes or hours:",
                 "type": "dropdown",
                 "options": ("Minutes", "Hours")
             },
             "leech_escalate": {
-                "description": "Longer bans for repeat offenders (starts over once they share enough)",
+                "description": "Ban repeat leechers for longer",
                 "type": "bool"
             },
             "leech_repeat_lengths": {
-                "description": "2nd, 3rd, 4th… ban (m, h, d, w or permanent):",
+                "description": "Their next bans, in order:",
                 "type": "string"
             },
             "forget_days": {
-                "description": "Forget users who haven't been banned for this many days (0 = never):",
+                "description": "Forget users this many days after their last ban ended (0 = never):",
                 "type": "int",
                 "minimum": 0
             },
             "never_ban": {
-                "description": "Never ban these users",
+                "description": "Never ban these users. They aren't checked at all.",
                 "type": "list string"
             },
             "never_ban_removed": {
-                "description": "Add users to this list when you remove them from the detected leechers list",
+                "description": "When you unban someone, also add them to the Never ban list",
                 "type": "bool"
             },
+            "quiet_log": {
+                "description": "Quiet log: only log bans, unbans and problems",
+                "type": "bool"
+            },
+            "record_stats": {
+                "description": "Keep statistics of everyone who requests files, for the Statistics page",
+                "type": "bool"
+            },
+            "check_all_users": {
+                "description": "Check every new user's share list while they download",
+                "type": "bool"
+            },
+            "spoof_percent": {
+                "description": "Count users as spoofing if their share list has less than this % "
+                               "of the files or folders they claim (0 = off):",
+                "type": "int",
+                "minimum": 0,
+                "maximum": 100
+            },
+            "sus_double_check": {
+                "description": "Double check suspicious users before banning them",
+                "type": "bool"
+            },
+            "size_check": {
+                "description": "When someone has too few files or folders, download their share "
+                               "list before banning them, to record how much they share",
+                "type": "bool"
+            },
+            "size_min_gb": {
+                "description": "Let them download anyway if they share at least this many GB (0 ="
+                               " never, only record the size):",
+                "type": "int",
+                "minimum": 0,
+                "maximum": 1000000
+            },
+            "recheck_hours": {
+                "description": "Check users who passed again after this many hours, the next time they "
+                               "download (0 = only once until Nicotine+ restarts):",
+                "type": "int",
+                "minimum": 0,
+                "maximum": 8760
+            },
+            "ban_no_share_list": {
+                "description": "Also ban users who meet the minimums if their share list doesn't arrive in time",
+                "type": "bool"
+            },
+            "size_check_timeout": {
+                "description": "Wait this many seconds for a share list. Users under your "
+                               "minimums or with suspicious shares are banned if it doesn't "
+                               "arrive in time:",
+                "type": "int",
+                "minimum": 10,
+                "maximum": 600
+            },
+            "size_check_upto_files": {
+                "description": "Also check users who meet the minimums but have fewer than this "
+                               "many files (0 = off):",
+                "type": "int",
+                "minimum": 0
+            },
+            "size_check_upto_folders": {
+                "description": "…or fewer than this many folders (0 = off):",
+                "type": "int",
+                "minimum": 0
+            },
             "permanent_bans": {
-                "description": "Ban these users permanently. No timer, and sharing enough doesn't unban them. "
-                               "Only Unban, or the Never ban list, lifts the ban.",
+                "description": "Ban these users forever. Sharing enough doesn't unban them. To "
+                               "let someone back, remove their name here, unban them, or add them"
+                               " to Never ban.",
+                "type": "list string"
+            },
+            "free_folders": {
+                "description": "Anyone can download from these shared folders without being "
+                               "checked",
                 "type": "list string"
             },
             "save_requests": {
-                "description": "Show which files detected users tried to download",
+                "description": "Remember which files caught users tried to download (shown in "
+                               "Detected users and History)",
                 "type": "bool"
             },
             "main_tab": {
@@ -1424,97 +2282,116 @@ class Plugin(BasePlugin):
                 "description": "Detected leechers",
                 "type": "list string"
             },
-            "enable_sus_detector": {"description": "Detect suspicious sharing patterns", "type": "bool"},
-            "sus_pattern_1000_50": {"description": "1000 files / 50 folders", "type": "bool"},
+            "enable_sus_detector": {"description": "Ban suspicious sharing patterns (also turns "
+                                                   "on the checks on the Suspicious shares page)", "type": "bool"},
+            "sus_pattern_1000_50": {
+                "description": "Ban users sharing exactly 1000 files in 50 folders (a common fake share)",
+                "type": "bool"
+            },
             "sus_custom_patterns": {
-                "description": "Custom suspicious patterns, one per entry as files/folders (e.g. 1500/75)",
+                "description": "Also ban these exact counts, written as files/folders (e.g. "
+                               "1500/75)",
                 "type": "list string"
             },
             "sus_divisible_by_25": {
-                "description": "File AND folder counts both divisible by 25 (e.g. 150/25, 1000/100)",
+                "description": "Ban users whose file and folder counts are both multiples of 25 "
+                               "(e.g. 150/25, 1000/100)",
                 "type": "bool"
             },
             "sus_more_folders_than_files": {
-                "description": "More folders than files",
+                "description": "Ban users with more folders than files",
                 "type": "bool"
             },
             "ban_circumvention": {
-                "description": ("Keep suspicious users banned if they change their file/folder counts "
-                                "shortly after being flagged"),
+                "description": "Keep suspicious users banned if they change their counts right "
+                               "after being caught",
                 "type": "bool"
             },
             "circumvention_window": {
-                "description": "Ban circumvention window (seconds after being flagged):",
+                "description": "Counts as \"right after\" within this many seconds:",
                 "type": "int",
                 "minimum": 1
             },
             "sus_username_u13": {
-                "description": "Treat 13-character usernames starting with 'u' as bots",
+                "description": "Ban 13-character usernames starting with 'u' as bots",
                 "type": "bool"
             },
             "bot_username_prefixes": {
-                "description": "Bot username prefixes (e.g. optbatch, musicpilot, slsk_):",
+                "description": "Ban usernames starting with any of these as bots (e.g. optbatch, "
+                               "musicpilot, slsk-):",
                 "type": "list string"
             },
             "bot_username_patterns": {
-                "description": "Bot username patterns (regular expressions, case-sensitive):",
+                "description": "Ban usernames matching these patterns as bots (regular "
+                               "expressions, for experts; capital letters matter):",
                 "type": "list string"
             },
 
             # Minimum speed check
             "speed_ban": {
-                "description": "Ban users whose average download speed from you is too low",
+                "description": "Ban users who download from you too slowly",
                 "type": "bool"
             },
             "speed_ignore": {
-                "description": "Ignore users whose average download speed from you is too low",
+                "description": "Ignore users who download from you too slowly",
                 "type": "bool"
             },
-            "speed_period": {"description": "Length of speed check:", "type": "string"},
+            "speed_period": {"description": "Measure their average speed over:", "type": "string"},
             "speed_period_unit": {
-                "description": "Time unit:",
+                "description": "Seconds, minutes or hours:",
                 "type": "dropdown",
                 "options": ("Seconds", "Minutes", "Hours")
             },
-            "speed_min": {"description": "Minimum download speed:", "type": "string"},
+            "speed_min": {"description": "Slowest speed allowed:", "type": "string"},
             "speed_unit": {
-                "description": "Speed unit:",
+                "description": "KB/s or MB/s:",
                 "type": "dropdown",
                 "options": ("KB/s", "MB/s")
             },
-            "speed_exempt_buddies": {"description": "Never speed ban buddies", "type": "bool"},
+            "speed_exempt_buddies": {"description": "Never ban buddies for being slow", "type": "bool"},
             "speed_require_threshold": {
-                "description": "Only enforce speed bans if number or size of queued downloads is above the threshold",
+                "description": "Only check the speed of users who have a lot queued",
                 "type": "bool"
             },
-            "speed_min_downloads": {"description": "Number of downloads:", "type": "int", "minimum": 0},
-            "speed_min_size": {"description": "Total size of downloads:", "type": "string"},
+            "speed_min_downloads": {"description": "…at least this many downloads queued:", "type": "int", "minimum": 0},
+            "speed_min_size": {"description": "…or at least this much queued in total:", "type": "string"},
             "speed_min_size_unit": {
-                "description": "Size unit:",
+                "description": "MB or GB:",
                 "type": "dropdown",
                 "options": ("MB", "GB")
             },
             "speed_unban": {
-                "description": "Unban after set amount of time (speed bans only)",
+                "description": "Unban slow users after a while (only bans for being slow)",
                 "type": "bool"
             },
-            "speed_unban_time": {"description": "Amount of time:", "type": "string"},
+            "speed_unban_time": {"description": "Unban them after:", "type": "string"},
             "speed_unban_unit": {
-                "description": "Time unit:",
+                "description": "Minutes or hours:",
                 "type": "dropdown",
                 "options": ("Minutes", "Hours")
             },
             "speed_send_message": {
-                "description": "Send a PM to users who are too slow (works without ban/ignore)",
+                "description": "Send slow users a private message (works even with ban and ignore"
+                               " off)",
                 "type": "bool"
             },
             "speed_message": {
-                "description": "Private message to send to users who are too slow:",
+                "description": "Message to send to slow users:",
                 "type": "textview"
             }
         }
 
         self.probed_users = {}
+        self.checked_at = OrderedDict()     # user -> monotonic time their check started, for rechecks
+
+        # Users whose share list was requested before deciding on a ban:
+        # user -> (monotonic time of the request, files, folders from the server, why: "low" for
+        #          too few files/folders, "band" if they meet the minimums but the size is in question,
+        #          "suspicious" for a suspicious pattern that is being double checked)
+        self.size_checks = {}
+        self.private_counts = {}        # user -> (files, folders) in locked folders, while checking them
+        self.last_counts = {}           # user -> (files, folders) last judged, for the statistics
+        self.share_list_hooked = False  # True while listening to share lists ourselves
 
         # Files users queued recently, saved to the database if they get caught
         self.recent_requests = OrderedDict()   # user -> deque of (time, virtual path)
@@ -1532,6 +2409,7 @@ class Plugin(BasePlugin):
         # Last known contents of the detected leechers list, used to spot
         # users removed by hand in the plugin settings
         self.known_leechers = set()
+        self.known_permanent = set()    # same for the permanent bans list
         self.timer_id = None
 
         # Minimum speed check state
@@ -1579,7 +2457,17 @@ class Plugin(BasePlugin):
         # Nicotine+ doesn't notify plugins when their settings are saved,
         # so check the detected leechers list for removals periodically
         self.open_database()
+
+        try:
+            # Nicotine+ tells plugins only the total of public and locked folders, so read
+            # the share lists ourselves. Runs after Nicotine+'s own handler.
+            events.connect("shared-file-list-response", self.on_share_list)
+            self.share_list_hooked = True
+        except Exception as error:
+            self.log("Can't read share lists, locked folders count as shared: %s", error)
+
         self.known_leechers = set(self.settings["detected_leechers"])
+        self.known_permanent = self.get_permanent_names()
         self.last_tick = time.monotonic()
         self.timer_id = events.schedule(delay=self.CHECK_INTERVAL, callback=self.tick, repeat=True)
         self.update_main_tab()
@@ -1588,6 +2476,14 @@ class Plugin(BasePlugin):
         if self.timer_id is not None:
             events.cancel_scheduled(self.timer_id)
             self.timer_id = None
+
+        if self.share_list_hooked:
+            try:
+                events.disconnect("shared-file-list-response", self.on_share_list)
+            except (KeyError, ValueError):
+                pass
+
+            self.share_list_hooked = False
 
         self.remove_main_tab()
         self.remove_settings_menu()
@@ -1602,11 +2498,11 @@ class Plugin(BasePlugin):
     # Database #
 
     def get_database_path(self):
-        """Path in the plugin folder. Moves the database there from the Nicotine+ data
-        folder, where the first version kept it."""
+        """Path in the Nicotine+ data folder, where updating the plugin can't delete it.
+        Moves the database there from the plugin folder, where earlier versions kept it."""
 
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.DATABASE_NAME)
-        old_path = os.path.join(config.data_folder_path, self.DATABASE_NAME)
+        path = os.path.join(config.data_folder_path, self.DATABASE_NAME)
+        old_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.DATABASE_NAME)
 
         if os.path.exists(path) or not os.path.exists(old_path):
             return path
@@ -1625,7 +2521,7 @@ class Plugin(BasePlugin):
 
             shutil.move(old_path, path)
         except (sqlite3.Error, OSError) as error:
-            self.log("Couldn't move the database to the plugin folder, using %s: %s", (old_path, error))
+            self.log("Couldn't move the database to the Nicotine+ data folder, using %s: %s", (old_path, error))
             return old_path
 
         self.log("Moved the database to %s", path)
@@ -1725,6 +2621,147 @@ class Plugin(BasePlugin):
 
             self.probed_users.pop(user, None)
 
+    def is_banned_as_leecher(self, user):
+        return self.database.is_active(user, "leecher")
+
+    NEXT_BAN = "next"
+    PERMANENT_BAN = "permanent"
+
+    def get_ban_choices(self):
+        """[(choice, label)] for banning by hand: the next ban in line, each ban in the
+        ban timer's order, and a permanent ban."""
+
+        choices = []
+
+        if self.settings["leech_unban"]:
+            repeats = len(self.get_repeat_lengths()) if self.settings["leech_escalate"] else 0
+
+            for level in range(1, repeats + 2):
+                seconds = self.get_leech_ban_seconds(level)
+
+                if seconds is None:
+                    choices.append((level, "%s ban (no end date)" % self.ordinal(level)))
+                    break
+
+                choices.append((level, "%s ban (%s)" % (self.ordinal(level), self.friendly_duration(seconds))))
+
+        choices.append((self.PERMANENT_BAN, "Permanent (stays banned until you unban them)"))
+        return choices
+
+    def get_next_ban_choice(self, users):
+        """The ban picked in the Ban a User box: the first named user's next ban (1st, 2nd…
+        and permanent after the last). Everyone named gets the ban that is picked."""
+
+        levels = [choice for choice, _label in self.get_ban_choices() if isinstance(choice, int)]
+
+        if not users:
+            return levels[0] if levels else self.PERMANENT_BAN
+
+        user = users[0]
+
+        if self.is_permanently_banned(user):
+            return self.PERMANENT_BAN
+
+        if not levels:
+            return self.PERMANENT_BAN
+
+        record = self.database.get(user, "leecher") if self.database is not None else None
+        offences = (record["offences"] if record is not None else 0) + 1
+        return offences if offences <= levels[-1] else self.PERMANENT_BAN
+
+    @staticmethod
+    def friendly_duration(seconds):
+        for size, name, smallest in ((86400, "day", 2), (3600, "hour", 1), (60, "minute", 1)):
+            if seconds >= size * smallest:
+                value = seconds / size
+                text = "%d" % value if value == int(value) else "%.1f" % value
+                return "%s %s%s" % (text, name, "" if text == "1" else "s")
+
+        return "%d seconds" % seconds
+
+    MAX_NOTE_LENGTH = 200
+
+    @classmethod
+    def clean_note(cls, note):
+        return " ".join(str(note or "").split())[:cls.MAX_NOTE_LENGTH]
+
+    def set_note(self, user, note, only_if_given=False):
+        """Set the note shown under a user's status; an empty note removes it. Returns
+        False if nothing changed."""
+
+        note = self.clean_note(note)
+        record = self.get_reason_record(user)
+
+        if record is None or (only_if_given and not note) or note == record["note"]:
+            return False
+
+        self.database.set_note(user, record["category"], note)
+        self.database.add_event(user, record["category"], "note", note or "removed")
+        self.refresh_views(force=True)
+        return True
+
+    def get_reason_record(self, user):
+        """The record whose reason the lists show: the leecher one, else the slow one."""
+
+        if self.database is None:
+            return None
+
+        return self.database.get(user, "leecher") or self.database.get(user, "slow")
+
+    def ban_as_leecher(self, user, choice=NEXT_BAN, note=""):
+        """Ban by hand the same way as a caught leecher, as the next ban in line, a chosen
+        ban (1st, 2nd…) or permanently. Changes the ban of someone already banned. Returns
+        a description of the ban, or None if nothing changed."""
+
+        user = user.strip()
+
+        if not user or self.database is None:
+            return None
+
+        if choice == self.PERMANENT_BAN:
+            if self.is_permanently_banned(user):
+                return None
+
+            self.ban_permanently([user])
+            self.set_note(user, note, only_if_given=True)
+            return "a permanent ban"
+
+        record = self.database.get(user, "leecher")
+        active = record is not None and record["active"]
+
+        if choice == self.NEXT_BAN:
+            if active:
+                return None
+
+            offences = (record["offences"] if record is not None else 0) + 1
+        else:
+            offences = int(choice)
+
+        # Asking for a ban overrides an earlier Never ban or permanent ban
+        self.settings["never_ban"][:] = [entry for entry in self.settings["never_ban"]
+                                         if entry.strip() != user]
+        self.remove_permanent_bans([user])
+        self.known_permanent.discard(user)
+
+        seconds = self.get_leech_ban_seconds(offences)
+        length = "no end date" if seconds is None else self.friendly_duration(seconds)
+        description = "their %s ban (%s)" % (self.ordinal(offences), length)
+
+        if active:
+            expires_at = None if seconds is None else time.time() + seconds
+            self.database.save(user, "leecher", record["reason"], offences, expires_at,
+                               record["banned"], record["ignored"])
+            self.database.add_event(user, "leecher", "changed", "Changed by hand to %s" % description)
+            self.log("Changed the ban of %s to %s.", (user, description))
+        else:
+            self.punish(user, "Banned by hand", "Banned by hand", timed=True, count_in_stats=False,
+                        offences=offences)
+
+        self.set_note(user, note, only_if_given=True)
+
+        self.refresh_views(force=True)
+        return description
+
     def is_banned_by_plugin(self, user):
         return self.database.is_active(user, "leecher") or self.database.is_active(user, "slow")
 
@@ -1741,6 +2778,9 @@ class Plugin(BasePlugin):
     # Permanent bans #
 
     PERMANENT_REASON = "Banned permanently by hand"
+
+    def get_permanent_names(self):
+        return {entry.strip() for entry in self.settings["permanent_bans"] if entry.strip()}
 
     def is_permanently_banned(self, user):
         return any(user == entry.strip() for entry in self.settings["permanent_bans"])
@@ -1769,7 +2809,25 @@ class Plugin(BasePlugin):
 
     def process_permanent_bans(self):
         """Ban users on the permanent ban list who aren't banned permanently yet, including
-        users added in the settings and users whose ban had a timer."""
+        users added in the settings and users whose ban had a timer. Users removed from the
+        list in the settings are unbanned."""
+
+        current = self.get_permanent_names()
+        removed = self.known_permanent - current
+        self.known_permanent = current
+
+        # Unban, Never ban and the detected leechers list already lifted their own removals
+        still_banned = []
+
+        for user in removed:
+            record = self.database.get(user, "leecher")
+
+            if record is not None and record["active"] and record["expires_at"] is None:
+                still_banned.append(user)
+
+        if still_banned:
+            self.log("Removed from the permanent bans list: %s.", ", ".join(sorted(still_banned)))
+            self.unban_users(still_banned)
 
         for entry in list(self.settings["permanent_bans"]):
             user = entry.strip()
@@ -1809,10 +2867,11 @@ class Plugin(BasePlugin):
         offences = record["offences"] if record is not None else 0
 
         # Turning a timed ban into a permanent one isn't a new offence
-        self.database.save(user, "leecher", self.PERMANENT_REASON, offences if was_active else offences + 1, None)
-        self.database.add_event(user, "leecher", "caught", self.PERMANENT_REASON)
+        reason = self.PERMANENT_REASON
+        self.database.save(user, "leecher", reason, offences if was_active else offences + 1, None)
+        self.database.add_event(user, "leecher", "caught", reason)
 
-        self.log("%s: %s. Action: %s.", (self.PERMANENT_REASON, user, ", ".join(actions)))
+        self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions)))
 
     @staticmethod
     def format_time(timestamp):
@@ -2025,29 +3084,264 @@ class Plugin(BasePlugin):
     EXPORTED_LISTS = (
         ("never_ban", "Never ban"),
         ("permanent_bans", "permanent bans"),
+        ("free_folders", "free folders"),
         ("bot_username_prefixes", "bot names"),
         ("bot_username_patterns", "bot name patterns"),
         ("sus_custom_patterns", "suspicious share patterns"),
     )
-    EXPORT_FORMAT = "anti-leecher-lists"
+    EXPORT_FORMAT = "anti-leecher-lists"     # older files: only the lists above
+    CONFIG_FORMAT = "anti-leecher-config"    # every setting
     MAX_IMPORT_SIZE = 5 * 1024 * 1024
+
+    # Not exported: who is banned lives in the database, which is backed up separately
+    NOT_EXPORTED = ("detected_leechers",)
+    # Settings without an option on any page, also exported
+    HIDDEN_EXPORTED = ("show_advanced", "stats_range", "list_filter", "list_ban_number", "list_sort",
+                       "history_filter", "history_ban_number", "history_sort")
 
     def build_backup_row(self, form, parent, page):
         from gi.repository import Gtk
 
         row = Gtk.Box(spacing=12, margin_top=12, visible=True)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True, visible=True)
         label = Gtk.Label(
-            label="Export or import the Never ban list, bot names and patterns, and suspicious share patterns",
-            xalign=0, wrap=True, hexpand=True, visible=True)
+            label="Export or import all Anti-Leecher settings and lists",
+            xalign=0, wrap=True, visible=True)
+        form.backup_database = Gtk.CheckButton(
+            label="Also back up the ban database (timers, history, files wanted, share sizes)",
+            active=True, visible=True)
         export_button = Gtk.Button(label="Export…", valign=Gtk.Align.CENTER, visible=True)
         import_button = Gtk.Button(label="Import…", valign=Gtk.Align.CENTER, visible=True)
         export_button.connect("clicked", self.on_export, form, parent)
         import_button.connect("clicked", self.on_import, form, parent)
 
-        for widget in (label, export_button, import_button):
+        add(text, label)
+        add(text, form.backup_database)
+
+        for widget in (text, export_button, import_button):
             add(row, widget)
 
         add(page, row)
+
+    # Free folders picker #
+
+    def build_free_folders_row(self, form, parent, page):
+        from gi.repository import Gtk
+
+        row = Gtk.Box(spacing=12, margin_end=12, visible=True)
+        label = Gtk.Label(label="Or pick them from the folders you share:", xalign=0, hexpand=True,
+                          visible=True)
+        button = Gtk.Button(label="Choose from Your Shares…", valign=Gtk.Align.CENTER, visible=True)
+        button.connect("clicked", self.on_choose_free_folders, form, parent)
+
+        add(row, label)
+        add(row, button)
+        add(page, row)
+
+    def get_public_shares(self):
+        """(name other users see, path on this computer) of every public shared folder."""
+
+        try:
+            shares = self.core.shares.get_shared_folders()[0]
+        except Exception:
+            shares = self.config.sections["transfers"]["shared"]
+
+        return [(share[0], share[1]) for share in shares if len(share) >= 2 and share[0]]
+
+    def on_choose_free_folders(self, _button, form, parent):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        shares = self.get_public_shares()
+
+        if not shares:
+            self.show_message(parent, "No Shared Folders",
+                              "You don't share any public folders yet. Add them in Nicotine+'s "
+                              "Preferences, under Shares.")
+            return
+
+        picker = FreeFolderPicker(self, shares, form.read("free_folders"))
+        dialog = OptionDialog(
+            parent=parent,
+            title="Free Folders",
+            message="Tick the folders anyone can download from without being checked. Ticking a "
+                    "folder ticks everything in it. Open a folder with the arrow and untick a "
+                    "folder inside it to keep that one checked. A dash means some folders inside "
+                    "are set differently. Click Apply afterwards to keep the change.",
+            buttons=[("cancel", "_Cancel"), ("ok", "_OK")],
+            callback=self.on_choose_free_folders_response,
+            callback_data=(form, picker)
+        )
+        add(dialog.container, picker.widget)
+        dialog.container.set_visible(True)
+        dialog.present()
+
+    def on_choose_free_folders_response(self, _dialog, _response_id, data):
+        form, picker = data
+        treeview = form.dialog.option_widgets["free_folders"]
+
+        for _row_id, iterator in list(treeview.iterators.items()):
+            if treeview.get_row_value(iterator, "description").strip() not in picker.entries:
+                treeview.remove_row(iterator)
+
+        self.add_list_entries(treeview, form.read("free_folders"), picker.entries)
+
+    # Settings check #
+
+    def build_settings_check(self, form):
+        """Warning box shown above every page, only while a setting needs a look."""
+
+        from gi.repository import Gtk
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_bottom=12, margin_end=12,
+                      visible=False)
+        heading = Gtk.Label(label="⚠ Check these settings", xalign=0, visible=True)
+        heading.get_style_context().add_class("heading")
+        form.settings_check_label = Gtk.Label(xalign=0, wrap=True, visible=True)
+        add(box, heading)
+        add(box, form.settings_check_label)
+        form.settings_check = box
+        self.update_settings_check(form)
+        return box
+
+    def update_settings_check(self, form):
+        """Show the settings that don't do what people would expect, as shown in the form
+        (including changes that weren't applied yet)."""
+
+        values = dict(self.settings)
+
+        for name in form.dialog.option_widgets:
+            try:
+                values[name] = form.read(name)
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+        problems = self.find_setting_problems(values)
+        label = form.settings_check_label
+        text = "\n".join("• " + problem for problem in problems)
+
+        if label.get_label() != text:
+            label.set_label(text)
+
+        if form.settings_check.get_visible() != bool(problems):
+            form.settings_check.set_visible(bool(problems))
+
+    def find_setting_problems(self, values):
+        """Plain-language warnings about settings that combine in surprising ways."""
+
+        def number(name):
+            return self._to_float(values.get(name, 0))
+
+        problems = []
+        min_gb = number("size_min_gb")
+        band = number("size_check_upto_files") > 0 or number("size_check_upto_folders") > 0
+
+        if not values.get("ban_leechers") and not values.get("ignore_leechers") and not values.get("ban_block_ip"):
+            problems.append("Ban, ignore and block IP are all off, so leechers are only written to the log.")
+
+        if number("num_files") <= 0 and number("num_folders") <= 0:
+            problems.append("The minimum files and folders are both 0, so nobody counts as a leecher.")
+
+        if values.get("size_check") and min_gb > 0:
+            problems.append(
+                "Share checks: people under your minimums who share at least %g GB are let through. "
+                "Set the GB to 0 if your minimums should always win." % min_gb)
+
+        if band and values.get("check_all_users"):
+            problems.append(
+                "Share checks: \"Users who meet the minimums\" is ignored while every new user is checked.")
+        elif band and min_gb <= 0:
+            problems.append(
+                "Share checks: \"Users who meet the minimums\" does nothing while the GB is 0.")
+
+        if values.get("ban_no_share_list") and not values.get("check_all_users") and not band:
+            problems.append(
+                "Share checks: banning users whose share list doesn't arrive does nothing unless every new "
+                "user is checked (Basics) or \"Users who meet the minimums\" is set.")
+
+        if values.get("send_message_to_leechers") and not str(values.get("message", "")).strip():
+            problems.append("Messages to leechers are on, but the message is empty.")
+
+        if values.get("leech_unban") and values.get("leech_escalate"):
+            invalid = [entry.strip() for entry in str(values.get("leech_repeat_lengths", "")).split(",")
+                       if entry.strip() and entry.strip().lower() not in ("permanent", "forever")
+                       and not re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhdw])", entry.strip().lower())]
+
+            if invalid:
+                problems.append(
+                    "Ban timer: \"%s\" in their next bans isn't understood and is skipped. Use for "
+                    "example 7d, 30d, 90d or permanent." % ", ".join(invalid))
+
+        if values.get("speed_ban") or values.get("speed_ignore"):
+            if self._to_float(values.get("speed_min", 0)) <= 0:
+                problems.append("Slow users: the slowest speed allowed is 0, so nobody is too slow.")
+
+        return problems
+
+    # Lists of people you chose by hand, kept when resetting
+    KEPT_ON_RESET = ("detected_leechers", "never_ban", "permanent_bans", "free_folders")
+
+    def build_reset_row(self, form, parent, page):
+        from gi.repository import Gtk
+
+        row = Gtk.Box(spacing=12, margin_top=24, margin_end=12, visible=True)
+        label = Gtk.Label(
+            label="Put every option back to the recommended setup. Your Never ban and Permanent bans lists, "
+                  "bans and history are kept.",
+            xalign=0, wrap=True, hexpand=True, visible=True)
+        label.get_style_context().add_class("dim-label")
+        button = Gtk.Button(label="Reset to Defaults…", valign=Gtk.Align.CENTER, visible=True)
+        button.connect("clicked", self.on_reset_defaults, form, parent)
+
+        add(row, label)
+        add(row, button)
+        add(page, row)
+
+    def on_reset_defaults(self, _button, form, parent):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        OptionDialog(
+            parent=parent,
+            title="Reset to Defaults",
+            message="Put every option on every page back to the recommended setup? Your Never ban and "
+                    "Permanent bans lists, bans and history are kept. You can look through the pages "
+                    "before clicking Apply, or Undo to go back.",
+            destructive_response_id="ok",
+            callback=self.on_reset_defaults_response,
+            callback_data=(form, parent)
+        ).present()
+
+    def on_reset_defaults_response(self, _dialog, _response_id, data):
+        form, parent = data
+        changed = self.reset_to_defaults(form)
+
+        if not changed:
+            self.show_message(parent, "Already the Defaults", "Every option is already set to the default.")
+
+    def reset_to_defaults(self, form):
+        """Shows the default of every option in the form, like an import. Nothing is saved
+        until the user clicks Apply. Returns how many options changed."""
+
+        changed = 0
+
+        for name, widget in form.dialog.option_widgets.items():
+            if name in self.KEPT_ON_RESET or name not in self.default_settings:
+                continue
+
+            current = form.read(name)
+            default = self.default_settings[name]
+
+            if current == default:
+                continue
+
+            if isinstance(current, list):
+                widget.clear()
+                self.add_list_entries(widget, [], default)
+                changed += 1
+
+            elif self.set_option(widget, current, default):
+                changed += 1
+
+        return changed
 
     def show_message(self, parent, title, message):
         from pynicotine.gtkgui.widgets.dialogs import MessageDialog
@@ -2058,29 +3352,56 @@ class Plugin(BasePlugin):
 
         FileChooserSave(
             parent=parent, callback=self.on_export_selected, callback_data=(form, parent),
-            title="Export Anti-Leecher Lists", initial_file="anti-leecher-lists.json"
+            title="Export Anti-Leecher Settings", initial_file="anti-leecher-settings.json"
         ).present()
 
     def on_export_selected(self, selected, data):
         form, parent = data
 
+        path = selected[0]
+        database_path = None
+
         try:
-            count = self.export_lists(selected[0], form)
-        except (OSError, ValueError) as error:
+            count = self.export_config(path, form)
+
+            backup = getattr(form, "backup_database", None)
+
+            if backup is not None and backup.get_active() and self.database is not None:
+                database_path = os.path.splitext(path)[0] + ".db"
+                self.backup_database(database_path)
+
+        except (OSError, ValueError, sqlite3.Error) as error:
             self.show_message(parent, "Export Failed", str(error))
             return
 
-        self.log("Exported %d entries to %s", (count, selected[0]))
-        self.show_message(parent, "Export Done", "Saved %d entries to %s" % (count, selected[0]))
+        message = "Saved %d settings to %s" % (count, path)
 
-    def export_lists(self, path, form):
-        """Saves the lists as shown, including changes that weren't applied yet."""
+        if database_path:
+            message += "\n\nThe ban database is in %s. To restore it, turn the plugin off, replace %s " \
+                       "with it, and turn the plugin on again." % (
+                           database_path, os.path.join(config.data_folder_path, self.DATABASE_NAME))
 
-        data = {"format": self.EXPORT_FORMAT, "version": 1}
+        self.log("Exported %d settings to %s%s", (count, path, " and the database" if database_path else ""))
+        self.show_message(parent, "Export Done", message)
 
-        for name, _label in self.EXPORTED_LISTS:
-            data[name] = list(dict.fromkeys(form.read(name)))
+    def export_config(self, path, form):
+        """Saves every setting as shown, including changes that weren't applied yet.
+        Returns how many settings were saved."""
 
+        settings = {}
+
+        for name in form.dialog.option_widgets:
+            if name in self.NOT_EXPORTED:
+                continue
+
+            value = form.read(name)
+            settings[name] = list(dict.fromkeys(value)) if isinstance(value, list) else value
+
+        for name in self.HIDDEN_EXPORTED:
+            settings[name] = self.settings[name]
+
+        data = {"format": self.CONFIG_FORMAT, "version": 2, "exported": time.strftime("%Y-%m-%d %H:%M"),
+                "settings": settings}
         temp_path = path + ".tmp"
 
         with open(temp_path, "w", encoding="utf-8") as file_handle:
@@ -2088,38 +3409,61 @@ class Plugin(BasePlugin):
             file_handle.write("\n")
 
         os.replace(temp_path, path)
-        return sum(len(data[name]) for name, _label in self.EXPORTED_LISTS)
+        return len(settings)
+
+    def backup_database(self, path):
+        """Consistent copy of the database while the plugin keeps using it."""
+
+        temp_path = path + ".tmp"
+
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        target = sqlite3.connect(temp_path)
+
+        try:
+            self.database.connection.backup(target)
+        finally:
+            target.close()
+
+        os.replace(temp_path, path)
 
     def on_import(self, _button, form, parent):
         from pynicotine.gtkgui.widgets.filechooser import FileChooser
 
         FileChooser(
             parent=parent, callback=self.on_import_selected, callback_data=(form, parent),
-            title="Import Anti-Leecher Lists"
+            title="Import Anti-Leecher Settings"
         ).present()
 
     def on_import_selected(self, selected, data):
         form, parent = data
 
         try:
-            added = self.import_lists(selected[0], form)
+            changed, added = self.import_file(selected[0], form)
         except (OSError, ValueError) as error:
             self.show_message(parent, "Import Failed", "Couldn't read %s: %s" % (selected[0], error))
             return
 
-        total = sum(added.values())
-
-        if not total:
-            self.show_message(parent, "Nothing to Import", "Everything in this file is already in your lists.")
+        if not changed and not added:
+            self.show_message(parent, "Nothing to Import", "Your settings already match this file.")
             return
 
-        details = ", ".join("%d %s" % (count, label) for (name, label) in self.EXPORTED_LISTS
-                            for count in (added[name],) if count)
-        self.show_message(parent, "Imported", "Added %s.\n\nClick Apply to keep them." % details)
+        parts = []
 
-    def import_lists(self, path, form):
-        """Adds the entries that are missing to the lists shown. Nothing is removed,
-        and nothing is saved until the user clicks Apply."""
+        if changed:
+            parts.append("changed %d setting%s" % (changed, "" if changed == 1 else "s"))
+
+        if added:
+            parts.append("added %d list entr%s" % (added, "y" if added == 1 else "ies"))
+
+        self.show_message(parent, "Imported", "%s.\n\nLook through the pages, then click Apply to keep them."
+                          % " and ".join(parts).capitalize())
+
+    def import_file(self, path, form):
+        """Shows the file's settings in the form. Lists only get the entries they're missing,
+        nothing is removed, and nothing is saved until the user clicks Apply.
+        Returns (settings changed, list entries added)."""
 
         if os.path.getsize(path) > self.MAX_IMPORT_SIZE:
             raise ValueError("the file is too large")
@@ -2127,34 +3471,97 @@ class Plugin(BasePlugin):
         with open(path, encoding="utf-8") as file_handle:
             data = json.load(file_handle)
 
-        if not isinstance(data, dict) or data.get("format") != self.EXPORT_FORMAT:
-            raise ValueError("this isn't an Anti-Leecher lists file")
+        if not isinstance(data, dict):
+            raise ValueError("this isn't an Anti-Leecher settings file")
 
-        added = {}
+        if data.get("format") == self.EXPORT_FORMAT:
+            # Older export with only the lists
+            settings = {name: data.get(name, []) for name, _label in self.EXPORTED_LISTS}
 
-        for name, _label in self.EXPORTED_LISTS:
-            entries = data.get(name, [])
+        elif data.get("format") == self.CONFIG_FORMAT and isinstance(data.get("settings"), dict):
+            settings = data["settings"]
 
-            if not isinstance(entries, list):
-                raise ValueError("'%s' isn't a list" % name)
+        else:
+            raise ValueError("this isn't an Anti-Leecher settings file")
 
-            treeview = form.dialog.option_widgets[name]
-            shown = set(form.read(name))
-            added[name] = 0
+        changed = added = 0
 
-            for entry in entries:
-                if not isinstance(entry, str):
-                    continue
+        for name, value in settings.items():
+            if name in self.NOT_EXPORTED:
+                continue
 
-                entry = entry.strip()[:500]
+            if name in self.HIDDEN_EXPORTED:
+                if value != self.settings[name] and type(value) is type(self.settings[name]):
+                    self.settings[name] = value
+                continue
 
-                if entry and entry not in shown:
-                    shown.add(entry)
-                    treeview.row_id += 1
-                    treeview.add_row([entry, treeview.row_id], select_row=False)
-                    added[name] += 1
+            widget = form.dialog.option_widgets.get(name)
+
+            if widget is None:
+                # From another version of the plugin
+                continue
+
+            current = form.read(name)
+
+            if isinstance(current, list):
+                if not isinstance(value, list):
+                    raise ValueError("'%s' isn't a list" % name)
+
+                added += self.add_list_entries(widget, current, value)
+
+            elif value != current and self.set_option(widget, current, value):
+                changed += 1
+
+        return changed, added
+
+    @staticmethod
+    def add_list_entries(treeview, current, entries):
+        shown = set(current)
+        added = 0
+
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+
+            entry = entry.strip()[:500]
+
+            if entry and entry not in shown:
+                shown.add(entry)
+                treeview.row_id += 1
+                treeview.add_row([entry, treeview.row_id], select_row=False)
+                added += 1
 
         return added
+
+    @staticmethod
+    def set_option(widget, current, value):
+        """Show a value in an option widget, if it has the same type as the current one."""
+
+        from pynicotine.gtkgui.dialogs.preferences import Preferences
+        from pynicotine.gtkgui.widgets.textview import TextView
+
+        if isinstance(current, bool):
+            if not isinstance(value, bool):
+                return False
+
+        elif isinstance(current, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+
+        elif isinstance(current, str):
+            if not isinstance(value, str):
+                return False
+
+            if isinstance(widget, TextView):
+                # Preferences.set_widget unescapes text, so set it as it is
+                widget.set_text(value)
+                return True
+
+        else:
+            return False
+
+        Preferences.set_widget(widget, value)
+        return True
 
     def refresh_views(self, force=False):
         """Update the lists of detected users that are on screen."""
@@ -2166,7 +3573,8 @@ class Plugin(BasePlugin):
     # Chat commands #
 
     def al_command(self, args, user=None, room=None):
-        """/al status, /al why <user>, /al unban <user>, /al never <user>. In a private
+        """/al status, /al why <user>, /al recheck <user>, /al leech <user>, /al ban <user>, /al unban <user>,
+        /al never <user>. In a private
         chat, the user defaults to the person you're chatting with."""
 
         action, _separator, target = args.strip().partition(" ")
@@ -2186,6 +3594,36 @@ class Plugin(BasePlugin):
         if action == "why":
             for line in self.describe_user(target):
                 self.output(line)
+            return True
+
+        if action == "recheck":
+            if not self.share_list_hooked:
+                self.output("Rechecking needs Anti-Leecher to read share lists, which isn't available.")
+                return False
+
+            self.recheck_users([target])
+            self.output("Rechecking %s. The result appears in the log." % target)
+            return True
+
+        if action == "leech":
+            description = self.ban_as_leecher(target)
+
+            if description is None:
+                self.output("%s is already banned as a leecher." % target)
+                return True
+
+            self.output("Banned %s as a leecher, %s. Use /al unban %s to lift it." % (target, description, target))
+            return True
+
+        if action == "ban":
+            if self.is_permanently_banned(target):
+                self.output("%s is already banned permanently." % target)
+                return True
+
+            was_never_ban = self.is_never_ban(target)
+            self.ban_permanently([target])
+            self.output("Banned %s permanently%s. Use /al unban %s to lift it." % (
+                target, " and removed them from the never ban list" if was_never_ban else "", target))
             return True
 
         if action == "unban":
@@ -2239,6 +3677,17 @@ class Plugin(BasePlugin):
                 line += ". Not banned"
 
             lines.append(line + ".")
+
+        size = self.database.get_share_sizes([user]).get(user)
+
+        if size is not None:
+            line = "Shares %s in %d files / %d folders" % (
+                self.format_size(size["size"]), size["files"], size["folders"])
+
+            if size["private_files"] or size["private_folders"]:
+                line += ", plus %d files / %d folders private" % (size["private_files"], size["private_folders"])
+
+            lines.append("%s (seen %s)." % (line, self.format_time(size["time"])))
 
         if self.settings["save_requests"]:
             paths = self.database.get_requests([user]).get(user, [])
@@ -2314,8 +3763,12 @@ class Plugin(BasePlugin):
             raise RuntimeError("unexpected dialog layout")
 
         widgets = dict(zip(names, rows))
-        listed = {name for _title, page_names in menu_pages for name in page_names}
-        pages = [*menu_pages, ("Other", [name for name in names if name not in listed])]
+        listed = {name for _title, page_names in menu_pages for name in page_names} | set(self.HIDDEN_OPTIONS)
+        # Options a page list forgot, so they can't go missing
+        pages = [*menu_pages, ("Unsorted", [name for name in names if name not in listed])]
+
+        # Not shown, but still read and saved through the dialog
+        form.hidden_rows = [widgets[name] for name in self.HIDDEN_OPTIONS if name in widgets]
 
         stack = Gtk.Stack(hexpand=True, vexpand=True, vhomogeneous=False, visible=True)
         sidebar = Gtk.StackSidebar(stack=stack, visible=True)
@@ -2323,6 +3776,8 @@ class Plugin(BasePlugin):
 
         for row in rows:
             container.remove(row)
+
+        advanced_pages = []
 
         for title, page_names in pages:
             page_rows = [widgets[name] for name in page_names if name in widgets]
@@ -2342,6 +3797,11 @@ class Plugin(BasePlugin):
                 form.history = HistoryView(self, parent, application)
                 add(page, form.history.widget)
 
+            elif title == self.STATS_PAGE:
+                form.stats = StatsView(self, parent)
+                add(page, form.stats.widget)
+
+
             for name in page_names:
                 if name not in widgets:
                     continue
@@ -2354,26 +3814,158 @@ class Plugin(BasePlugin):
 
                 add(page, widgets[name])
 
-            if title == "General":
+                if name in self.SETTINGS_NOTES:
+                    note = Gtk.Label(label=self.SETTINGS_NOTES[name], xalign=0, wrap=True, margin_end=12,
+                                     visible=True)
+                    note.get_style_context().add_class("dim-label")
+                    add(page, note)
+
+                if name == "free_folders":
+                    self.build_free_folders_row(form, parent, page)
+
+            if title == self.BACKUP_PAGE:
                 self.build_backup_row(form, parent, page)
+
+            if title == self.FIRST_SETTINGS_PAGE:
+                self.build_reset_row(form, parent, page)
 
             stack.add_titled(page, title, title)
 
-        # Allow removing several users at once from the normal list as well
-        dialog.option_widgets["detected_leechers"].widget.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+            if title in self.ADVANCED_PAGES:
+                advanced_pages.append(page)
 
-        content = stack
+        self.link_share_check_options(form, widgets)
+        self.link_sus_options(form, widgets)
+        self.link_ban_length_options(form, widgets)
+        sidebar = self.build_advanced_switch(form, stack, sidebar, advanced_pages)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True, visible=True)
+        add(content, self.build_settings_check(form))
+        page_area = stack
 
         if scrolled:
             # The settings dialog scrolls by itself
-            content = Gtk.ScrolledWindow(
+            page_area = Gtk.ScrolledWindow(
                 child=stack, hexpand=True, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True)
-            stack.connect("notify::visible-child", lambda *_args: content.get_vadjustment().set_value(0))
+            stack.connect("notify::visible-child", lambda *_args: page_area.get_vadjustment().set_value(0))
 
-        add(layout, sidebar)
+        add(content, page_area)
+
+        add(layout, sidebar)    # side menu and the advanced switch
         add(layout, content)
         form.layout = layout
         form.stack = stack
+
+    def build_advanced_switch(self, form, stack, sidebar, advanced_pages):
+        """Side menu with an "Advanced settings" switch below it. Returns the new side menu column."""
+
+        from gi.repository import Gtk
+
+        # Not stretched: the label below expands, which would otherwise widen the whole side menu
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=False, visible=True)
+        sidebar.set_vexpand(True)
+        # Lined up with the text of the side menu entries
+        row = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=15, margin_end=12, visible=True)
+        label = Gtk.Label(label="Advanced", xalign=0, hexpand=True, visible=True)
+        switch = Gtk.Switch(active=self.settings["show_advanced"], valign=Gtk.Align.CENTER, visible=True)
+        row.set_tooltip_text("Advanced settings: show every option. The basic pages are enough for most people.")
+
+        add(row, label)
+        add(row, switch)
+        add(column, sidebar)
+        add(column, row)
+
+        def update(*_args):
+            show = switch.get_active()
+            self.settings["show_advanced"] = show
+
+            # Hidden pages are left out of the side menu. In GTK 4 the side menu follows the
+            # stack page's own visibility, in GTK 3 the child's.
+            for page in advanced_pages:
+                page.set_visible(show)
+
+                if hasattr(stack, "get_page"):
+                    stack.get_page(page).set_visible(show)
+
+            current = stack.get_visible_child()
+
+            if current is None or not current.get_visible():
+                stack.set_visible_child_name(self.FIRST_SETTINGS_PAGE)
+
+        switch.connect("notify::active", update)
+        update()
+        form.advanced_switch = switch
+        return column
+
+    def link_ban_length_options(self, form, rows):
+        """The ban timer options only matter with the timer on, the unit only with a length
+        above 0, and the repeat bans only with longer bans for repeat leechers on."""
+
+        option_widgets = form.dialog.option_widgets
+        switch = option_widgets.get("leech_unban")
+        entry = option_widgets.get("leech_unban_time")
+        escalate = option_widgets.get("leech_escalate")
+        names = ("leech_unban_time", "leech_unban_unit", "leech_escalate", "leech_repeat_lengths")
+
+        if switch is None or entry is None or escalate is None or any(name not in rows for name in names):
+            return
+
+        def update(*_args):
+            timer = switch.get_active()
+            rows["leech_unban_time"].set_sensitive(timer)
+            rows["leech_unban_unit"].set_sensitive(timer and self._to_float(entry.get_text()) > 0)
+            rows["leech_escalate"].set_sensitive(timer)
+            rows["leech_repeat_lengths"].set_sensitive(timer and escalate.get_active())
+
+        switch.connect("notify::active", update)
+        entry.connect("changed", update)
+        escalate.connect("notify::active", update)
+        update()
+
+    def link_sus_options(self, form, rows):
+        """The suspicious patterns only work while the detector is on."""
+
+        option_widgets = form.dialog.option_widgets
+        switch = option_widgets.get("enable_sus_detector")
+        dependants = [name for name in ("sus_pattern_1000_50", "sus_divisible_by_25", "sus_more_folders_than_files",
+                                        "sus_custom_patterns", "sus_double_check") if name in rows]
+
+        if switch is None:
+            return
+
+        def update(*_args):
+            for name in dependants:
+                rows[name].set_sensitive(switch.get_active())
+
+        switch.connect("notify::active", update)
+        update()
+
+    def link_share_check_options(self, form, rows):
+        """Grey out whichever of checking every new user and the size band isn't in use."""
+
+        option_widgets = form.dialog.option_widgets
+        switch = option_widgets.get("check_all_users")
+        spins = [option_widgets.get(name) for name in self.SIZE_BAND_OPTIONS]
+
+        if switch is None or None in spins or "check_all_users" not in rows:
+            return
+
+        def update(*_args):
+            check_all = switch.get_active()
+            band = any(spin.get_value_as_int() > 0 for spin in spins)
+
+            # If both are set, checking every new user wins, like in check_user
+            rows["check_all_users"].set_sensitive(check_all or not band)
+
+            for name in self.SIZE_BAND_OPTIONS:
+                rows[name].set_sensitive(not check_all)
+
+        switch.connect("notify::active", update)
+
+        for spin in spins:
+            spin.connect("value-changed", update)
+
+        update()
 
     def tick(self):
         # Nicotine+ may still run a tick that was already queued when the plugin was turned off
@@ -2387,6 +3979,7 @@ class Plugin(BasePlugin):
             self.process_never_ban()
             self.process_permanent_bans()
             self.process_leech_unbans()
+            self.process_size_checks()
             self.refresh_views()
             self.process_unbans()
             self.clean_database()
@@ -2583,8 +4176,12 @@ class Plugin(BasePlugin):
             self.probed_users.pop(user, None)
             self.undo_punishment(user, "Leecher ban time is up")
 
-    def punish(self, user, reason, details, timed=False):
+    def punish(self, user, reason, details, timed=False, count_in_stats=True, offences=None):
         actions = []
+
+        if count_in_stats:
+            files, folders = self.last_counts.get(user, (0, 0))
+            self.record_outcome(user, self.classify_ban(user, reason), files, folders)
 
         if self.settings["ban_leechers"]:
             self.core.network_filter.ban_user(user)
@@ -2610,8 +4207,10 @@ class Plugin(BasePlugin):
 
         self.known_leechers.add(user)
 
-        record = self.database.get(user, "leecher")
-        offences = (record["offences"] if record is not None else 0) + 1
+        if offences is None:
+            record = self.database.get(user, "leecher")
+            offences = (record["offences"] if record is not None else 0) + 1
+
         ban_seconds = self.get_leech_ban_seconds(offences) if timed else None
         expires_at = None if ban_seconds is None else time.time() + ban_seconds
 
@@ -2627,7 +4226,43 @@ class Plugin(BasePlugin):
 
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
 
-    def accept(self, user, num_files, num_folders, is_buddy=False):
+    def classify_ban(self, user, reason):
+        """The result shown in the statistics for a ban with this reason."""
+
+        if reason.startswith("Recheck: "):
+            reason = reason[len("Recheck: "):]
+
+        if reason.startswith("Bot"):
+            return "bot"
+
+        if reason.startswith("Spoofed"):
+            return "spoofed"
+
+        if reason.startswith("Suspicious"):
+            return "suspicious"
+
+        private_files = self.private_counts.get(user, (0, 0))[0]
+        public_files = self.last_counts.get(user, (0, 0))[0]
+        return "private" if private_files > public_files else "leecher"
+
+    def log_routine(self, message, args=None):
+        """Log lines about users who pass and checks under way, left out with the quiet log on.
+        Bans, unbans, warnings and errors are always logged."""
+
+        if not self.settings["quiet_log"]:
+            self.log(message, args)
+
+    def record_outcome(self, user, outcome, num_files, num_folders):
+        if not self.settings["record_stats"] or self.database is None:
+            return
+
+        try:
+            self.database.save_outcome(user, outcome, num_files, num_folders)
+        except sqlite3.Error as error:
+            self.log("Couldn't save statistics: %s", error)
+
+    def accept(self, user, num_files, num_folders, is_buddy=False, message=None):
+        """message replaces the usual log line, or "" for none."""
         self.recent_requests.pop(user, None)
         was_detected = user in self.settings["detected_leechers"]
 
@@ -2640,11 +4275,17 @@ class Plugin(BasePlugin):
         self.probed_users[user] = "okay"
         self.pattern_flagged.pop(user, None)
 
-        if is_buddy:
-            self.log("Buddy %s is sharing %d files in %d folders. Not complaining.",
+        if not is_buddy:
+            self.record_outcome(user, "sharer", num_files, num_folders)
+
+        if message is not None:
+            if message:
+                self.log_routine(message)
+        elif is_buddy:
+            self.log_routine("Buddy %s is sharing %d files in %d folders. Not complaining.",
                      (user, num_files, num_folders))
         else:
-            self.log("User %s meets requirements (%d files, %d folders).", (user, num_files, num_folders))
+            self.log_routine("User %s meets requirements (%d files, %d folders).", (user, num_files, num_folders))
 
         record = self.database.get(user, "leecher")
 
@@ -2728,10 +4369,17 @@ class Plugin(BasePlugin):
 
         return False
 
-    def check_user(self, user, num_files, num_folders, source="server"):
+    def check_user(self, user, num_files, num_folders, source="server", shared_size=None):
         num_files = num_files or 0
         num_folders = num_folders or 0
         state = self.probed_users.get(user)
+
+        if state is not None and state != "okay":
+            self.last_counts[user] = (num_files, num_folders)
+
+        if source == "peer":
+            # Their share list arrived, so a pending size check is answered
+            self.size_checks.pop(user, None)
 
         if state is None or state == "okay":
             # Not watching this user, or already accepted
@@ -2746,7 +4394,7 @@ class Plugin(BasePlugin):
             self.probed_users[user] = "processed_leecher"
             return
 
-        if state == "requesting_shares" and source != "peer":
+        if state in ("requesting_shares", "requesting_verify") and source != "peer":
             # Waiting for the real numbers from the peer, ignore server stats
             return
 
@@ -2763,13 +4411,39 @@ class Plugin(BasePlugin):
 
         if self.is_sus_counts(num_files, num_folders):
             if state.startswith("requesting"):
+                if self.settings["sus_double_check"] and source != "peer":
+                    # The server's numbers can be out of date. Their real share list decides:
+                    # still suspicious and they're banned, otherwise the normal checks apply.
+                    self.start_size_check(user, num_files, num_folders, "suspicious")
+                    return
+
                 self.pattern_flagged[user] = (num_files, num_folders, time.monotonic())
                 counts = "%d files / %d folders" % (num_files, num_folders)
                 self.punish(user, "Suspicious share pattern (%s)" % counts, "Suspicious pattern: %s" % counts)
             return
 
         if num_files >= self.settings["num_files"] and num_folders >= self.settings["num_folders"]:
-            self.accept(user, num_files, num_folders)
+            if (source != "peer" and self.settings["check_all_users"] and self.share_list_hooked
+                    and state.startswith("requesting")):
+                # Let them download now and check their share list meanwhile. The size
+                # band is checked then too, once the size is known.
+                # start_size_check logs that they're allowed while being checked
+                self.accept(user, num_files, num_folders, message="")
+                self.start_size_check(user, num_files, num_folders, "verify")
+                return
+
+            if self.in_size_band(num_files, num_folders) and not self.passes_size_band(
+                    user, state, num_files, num_folders, shared_size):
+                return
+
+            message = None
+
+            if source == "peer" and shared_size is not None:
+                # The result of a share list check, not a new check
+                message = "Share list of %s checked: %s (%s). Passes." % (
+                    user, self.describe_counts(user, num_files, num_folders), self.format_size(shared_size))
+
+            self.accept(user, num_files, num_folders, message=message)
             return
 
         if not state.startswith("requesting"):
@@ -2781,20 +4455,432 @@ class Plugin(BasePlugin):
             self.probed_users[user] = "processed_leecher"
             return
 
-        if (num_files <= 0 or num_folders <= 0) and state != "requesting_shares":
+        if (num_files <= 0 or num_folders <= 0) and state != "requesting_shares" and source != "peer":
             # SoulseekQt only sends its share counts to the server on startup,
             # so verify the real numbers with the peer
-            self.log("User %s shows 0 shares; requesting share list to verify…", user)
+            self.log_routine("User %s shows 0 shares; requesting share list to verify…", user)
             self.probed_users[user] = "requesting_shares"
             self.core.userbrowse.request_user_shares(user)
             return
 
-        counts = "%d files / %d folders" % (num_files, num_folders)
+        counts = self.describe_counts(user, num_files, num_folders)
+
+        if self.settings["size_check"]:
+            if shared_size is None:
+                # Find out how much they share before deciding
+                self.start_size_check(user, num_files, num_folders)
+                return
+
+            min_gb = self.settings["size_min_gb"]
+
+            if min_gb > 0 and shared_size >= min_gb * self.SIZE_UNITS["gb"]:
+                self.probed_users[user] = "okay"
+                self.log("User %s has only %s, but shares %s (at least %d GB). Not banning.",
+                         (user, counts, self.format_size(shared_size), min_gb))
+                return
+
+            # The size is shown from the share sizes table, so not saved in the reason
+            self.punish(user, "Leecher detected (%s, sharing %s)" % (counts, self.format_size(shared_size)), counts,
+                        timed=True)
+            return
+
         self.punish(user, "Leecher detected (%s)" % counts, counts, timed=True)
+
+    # Share list check #
+
+    def on_share_list(self, msg):
+        user = msg.username
+
+        if self.database is None or not user:
+            return
+
+        public_files = public_size = 0
+
+        for _folder_path, files in msg.list:
+            public_files += len(files)
+            public_size += sum(file_info[2] for file_info in files)
+
+        private_folders = len(msg.privatelist)
+        private_files = sum(len(files) for _folder_path, files in msg.privatelist)
+
+        try:
+            self.check_share_list(user, public_files, len(msg.list), public_size, private_files, private_folders)
+        except Exception as error:
+            self.log("Couldn't check the share list of %s: %s", (user, error))
+
+    def check_share_list(self, user, public_files, public_folders, public_size, private_files, private_folders):
+        pending = self.size_checks.get(user)
+        self.record_share_size(user, public_size, public_files, public_folders, private_files, private_folders)
+
+        if pending is not None and pending[3] == "recheck":
+            del self.size_checks[user]
+            self.private_counts[user] = (private_files, private_folders)
+
+            try:
+                self.finish_recheck(user, public_files, public_folders, public_size)
+            finally:
+                self.private_counts.pop(user, None)
+            return
+
+        if pending is not None and self.is_spoofing(user, pending, public_files + private_files,
+                                                    public_folders + private_folders):
+            return
+
+        self.private_counts[user] = (private_files, private_folders)
+
+        try:
+            # Only the public part counts
+            self.check_user(user, public_files, public_folders, source="peer", shared_size=public_size)
+        finally:
+            self.private_counts.pop(user, None)
+
+    def is_spoofing(self, user, pending, real_files, real_folders):
+        """True if the server shows far more than their share list has. Bans them, unless
+        they were banned already."""
+
+        percent = self.settings["spoof_percent"]
+        _started, server_files, server_folders, _kind = pending
+
+        if percent <= 0 or not (
+                real_files * 100 < server_files * percent or real_folders * 100 < server_folders * percent):
+            return False
+
+        if (self.is_never_ban(user) or self.is_permanently_banned(user) or user in self.core.buddies.users
+                or self.probed_users.get(user) in (None, "okay")):
+            return False
+
+        self.size_checks.pop(user, None)
+        self.last_counts[user] = (server_files, server_folders)
+
+        if self.probed_users.get(user) != "processed_leecher":
+            self.punish(user, "Spoofed share counts (server shows %d files / %d folders, share list has %d / %d)"
+                        % (server_files, server_folders, real_files, real_folders),
+                        "Spoofed: shows %d files / %d folders, has %d / %d"
+                        % (server_files, server_folders, real_files, real_folders), timed=True)
+
+        return True
+
+    def recheck_users(self, users):
+        """Download their share lists and judge them by the current rules, like a new request."""
+
+        for user in dict.fromkeys(users):
+            self.size_checks[user] = (time.monotonic(), 0, 0, "recheck")
+            self.log_routine("Rechecking %s…", user)
+            self.core.userbrowse.request_user_shares(user)
+
+    def judge_shares(self, user, num_files, num_folders, shared_size):
+        """None if the share list passes the current rules, otherwise (log reason, saved reason)."""
+
+        counts = self.describe_counts(user, num_files, num_folders)
+
+        if self.is_sus_counts(num_files, num_folders):
+            return "Suspicious share pattern (%s)" % counts, "Suspicious pattern: %s" % counts
+
+        if num_files < self.settings["num_files"] or num_folders < self.settings["num_folders"]:
+            return "Leecher detected (%s, sharing %s)" % (counts, self.format_size(shared_size)), counts
+
+        if self.in_size_band(num_files, num_folders) and \
+                shared_size < self.settings["size_min_gb"] * self.SIZE_UNITS["gb"]:
+            return ("Shares too little (%s, sharing %s, under %d GB)" % (
+                counts, self.format_size(shared_size), self.settings["size_min_gb"]),
+                "%s · under %d GB" % (counts, self.settings["size_min_gb"]))
+
+        return None
+
+    def finish_recheck(self, user, num_files, num_folders, shared_size):
+        self.last_counts[user] = (num_files, num_folders)
+        verdict = self.judge_shares(user, num_files, num_folders, shared_size)
+        summary = "%s (%s)" % (self.describe_counts(user, num_files, num_folders), self.format_size(shared_size))
+        banned = self.database.is_active(user, "leecher")
+
+        if self.is_never_ban(user) or user in self.core.buddies.users:
+            self.log("Recheck of %s: %s, %s. On the never ban list or a buddy, so nothing changes.",
+                     (user, summary, "fails" if verdict else "passes"))
+
+        elif self.is_permanently_banned(user):
+            self.log("Recheck of %s: %s, %s. Banned permanently by hand, so they stay banned.",
+                     (user, summary, "fails" if verdict else "passes"))
+
+        elif verdict is None:
+            if banned:
+                self.known_leechers.discard(user)
+
+                if user in self.settings["detected_leechers"]:
+                    self.settings["detected_leechers"].remove(user)
+
+                self.forgive(user)
+                self.undo_punishment(user, "Passed a recheck")
+
+            self.probed_users[user] = "okay"
+            self.log("Recheck of %s: %s, passes%s.", (user, summary, ". Unbanned" if banned else ""))
+
+        elif banned:
+            self.log("Recheck of %s: %s, still fails. They stay banned.", (user, summary))
+
+        else:
+            self.punish(user, "Recheck: " + verdict[0], verdict[1], timed=True)
+
+        self.refresh_views(force=True)
+
+    def describe_counts(self, user, num_files, num_folders):
+        """e.g. "40 files / 2 folders", plus the locked folders while checking a share list."""
+
+        counts = "%d files / %d folders" % (num_files, num_folders)
+        private_files, private_folders = self.private_counts.get(user, (0, 0))
+
+        if private_files or private_folders:
+            counts += " public, %d files / %d folders private" % (private_files, private_folders)
+
+        return counts
+
+    # Share size check #
+
+    def in_size_band(self, num_files, num_folders):
+        """True for users who meet the minimums, but not the higher numbers that are
+        trusted without looking at the size. Needs a minimum GB to compare with."""
+
+        if self.settings["size_min_gb"] <= 0 or self.settings["check_all_users"]:
+            # Nothing to compare with, or every new user is checked instead
+            return False
+
+        upto_files = self.settings["size_check_upto_files"]
+        upto_folders = self.settings["size_check_upto_folders"]
+
+        return ((upto_files > 0 and num_files < upto_files)
+                or (upto_folders > 0 and num_folders < upto_folders))
+
+    def passes_size_band(self, user, state, num_files, num_folders, shared_size):
+        """For users in the size band. Returns True to accept them; otherwise their share
+        list was requested, or they were banned for sharing too little."""
+
+        min_bytes = self.settings["size_min_gb"] * self.SIZE_UNITS["gb"]
+        counts = self.describe_counts(user, num_files, num_folders)
+
+        if shared_size is None:
+            if state.startswith("requesting"):
+                # A new request: look at their share list before deciding
+                self.start_size_check(user, num_files, num_folders, "band")
+                return False
+
+            # Updated stats of a user dealt with earlier: go by what is known
+            known = self.database.get_share_sizes([user]).get(user)
+            shared_size = known["size"] if known is not None else None
+
+        if shared_size is None or shared_size >= min_bytes:
+            return True
+
+        if state != "processed_leecher":
+            self.punish(user, "Shares too little (%s, sharing %s, under %d GB)" % (
+                counts, self.format_size(shared_size), self.settings["size_min_gb"]),
+                "%s · under %d GB" % (counts, self.settings["size_min_gb"]), timed=True)
+
+        return False
+
+    def record_share_size(self, user, size, files, folders, private_files=0, private_folders=0):
+        """Remember the size of users this plugin deals with, including when you browse them."""
+
+        if self.database is None:
+            return
+
+        if (user in self.size_checks or self.database.get(user, "leecher") is not None
+                or self.database.get(user, "slow") is not None):
+            self.database.save_share_size(user, size, files, folders, private_files, private_folders)
+
+    def start_size_check(self, user, num_files, num_folders, kind="low"):
+        self.size_checks[user] = (time.monotonic(), num_files, num_folders, kind)
+        self.probed_users[user] = "requesting_verify" if kind == "verify" else "requesting_shares"
+
+        if kind == "verify":
+            self.log_routine("User %s meets the minimums (%d files / %d folders), so they can download. Checking "
+                     "their share list meanwhile…", (user, num_files, num_folders))
+        elif kind == "suspicious":
+            self.log_routine("User %s has a suspicious share pattern (%d files / %d folders); double checking their "
+                     "share list before deciding…", (user, num_files, num_folders))
+        else:
+            self.log_routine("User %s has %d files / %d folders; checking how much they share before deciding…",
+                     (user, num_files, num_folders))
+        self.core.userbrowse.request_user_shares(user)
+
+    def process_size_checks(self):
+        """Ban users whose share list didn't arrive in time, e.g. offline or firewalled."""
+
+        if not self.size_checks:
+            return
+
+        timeout = max(self.settings["size_check_timeout"], 10)
+        now = time.monotonic()
+
+        for user, (started, num_files, num_folders, kind) in list(self.size_checks.items()):
+            if now - started < timeout:
+                continue
+
+            del self.size_checks[user]
+
+            if kind == "recheck":
+                self.log("Recheck of %s: their share list didn't arrive (offline or firewalled?). "
+                         "Nothing changes.", user)
+                continue
+
+            if kind == "verify":
+                if self.probed_users.get(user) != "requesting_verify":
+                    continue
+
+                if self.settings["ban_no_share_list"] and not self.is_never_ban(user) \
+                        and user not in self.core.buddies.users:
+                    self.punish_no_share_list(user, num_files, num_folders)
+                    continue
+
+                # Already allowed, so leave them be
+                self.probed_users[user] = "okay"
+                self.log_routine("Share list of %s didn't arrive; leaving them be.", user)
+                continue
+
+            if (self.probed_users.get(user) != "requesting_shares" or self.is_never_ban(user)
+                    or user in self.core.buddies.users):
+                continue
+
+            counts = "%d files / %d folders" % (num_files, num_folders)
+
+            if kind == "suspicious":
+                self.pattern_flagged[user] = (num_files, num_folders, time.monotonic())
+                self.punish(user, "Suspicious share pattern (%s, share list didn't arrive)" % counts,
+                            "Suspicious pattern: %s · share list didn't arrive" % counts)
+                continue
+
+            if kind == "band" and self.settings["ban_no_share_list"]:
+                self.punish_no_share_list(user, num_files, num_folders)
+                continue
+
+            if kind == "band":
+                # They meet the minimums, so give them the benefit of the doubt
+                self.log_routine("Share list of %s didn't arrive; they meet the minimums, so allowing them.", user)
+                self.accept(user, num_files, num_folders)
+                continue
+
+            self.punish(user, "Leecher detected (%s, share list didn't arrive)" % counts,
+                        "%s · share list didn't arrive" % counts, timed=True)
+
+    @staticmethod
+    def format_size(size):
+        size = float(size)
+
+        for unit, factor in (("TB", 1024.0 ** 4), ("GB", 1024.0 ** 3)):
+            if size >= factor:
+                return "%.1f %s" % (size / factor, unit)
+
+        return "%.0f MB" % (size / 1024.0 ** 2)
+
+    def format_share_info(self, row):
+        """e.g. "312.4 GB" or "2.1 GB public, 3200 files private", from a share_sizes row."""
+
+        text = self.format_size(row["size"])
+
+        if row["private_files"]:
+            text += " public, %d files private" % row["private_files"]
+
+        return text
 
     # Notifications #
 
+    @staticmethod
+    def is_full_path(path):
+        """True for a path on your computer (/data/books, C:\\Books), False for a share name."""
+        return path.startswith(("/", "\\")) or path[1:2] == ":"
+
+    @staticmethod
+    def normalize_path(path):
+        return path.replace("\\", "/").strip().rstrip("/").casefold()
+
+    def entry_depth(self, entry, virtual_path, real_path):
+        """How many folders deep a path is below a Free folders entry: 0 if it's the entry's
+        folder itself, None if it isn't in that folder at all. An exception (!) entry is
+        matched like the folder it names."""
+
+        entry = entry.strip()
+
+        if entry.startswith("!"):
+            entry = entry[1:].strip()
+
+        if not entry:
+            return None
+
+        # Share names are matched against the path other users see (Books\\file.pdf),
+        # full paths against the file's path on this computer
+        path = real_path if self.is_full_path(entry) else virtual_path
+
+        if not path or not self.normalize_path(entry):
+            return None
+
+        return self.folder_depth(path, entry)
+
+    @classmethod
+    def folder_depth(cls, path, folder):
+        """How many folders deep path is inside folder (0 = the same), or None."""
+
+        path = cls.normalize_path(path)
+        folder = cls.normalize_path(folder)
+
+        if path == folder:
+            return 0
+
+        if folder and path.startswith(folder + "/"):
+            return path.count("/") - folder.count("/")
+
+        return None
+
+    def is_free_file(self, virtual_path, real_path, entries=None):
+        """True if the file is in one of the Free folders, which anyone can download from.
+        The entry for the closest folder decides, so !PDF/Private keeps that folder
+        checked even though PDF is free."""
+
+        closest = None    # (depth, is an exception)
+
+        for entry in self.settings["free_folders"] if entries is None else entries:
+            depth = self.entry_depth(entry, virtual_path, real_path)
+
+            if depth is None:
+                continue
+
+            exception = entry.strip().startswith("!")
+
+            # For the same folder named both ways, the exception wins
+            if closest is None or depth < closest[0] or (depth == closest[0] and exception):
+                closest = (depth, exception)
+
+        return closest is not None and not closest[1]
+
+    def set_folder_free(self, entries, virtual_path, real_path, free):
+        """Free folders entries with this folder, and everything in it, made free or not.
+        Entries for folders inside it are dropped, since it now decides for all of them."""
+
+        kept = [entry for entry in entries
+                if entry.strip() and self.entry_inside(entry, virtual_path, real_path) is None]
+
+        if self.is_free_file(virtual_path, real_path, kept) != free:
+            kept.append(virtual_path if free else "!" + virtual_path)
+
+        return kept
+
+    def entry_inside(self, entry, virtual_path, real_path):
+        """How many folders deep an entry's folder is inside this folder (0 = the folder
+        itself), or None if it's somewhere else."""
+
+        name = entry.strip()
+
+        if name.startswith("!"):
+            name = name[1:].strip()
+
+        if not name:
+            return None
+
+        folder = real_path if self.is_full_path(name) else virtual_path
+        return self.folder_depth(name, folder) if folder else None
+
     def upload_queued_notification(self, user, virtual_path, real_path):
+        if self.is_free_file(virtual_path, real_path):
+            # Anyone can have these, so this download doesn't start a check
+            return
+
         if self.settings["save_requests"] and not self.is_never_ban(user) and self.probed_users.get(user) != "okay":
             self.remember_request(user, virtual_path)
 
@@ -2802,9 +4888,19 @@ class Plugin(BasePlugin):
             return
 
         if user in self.probed_users:
-            return
+            if not self.is_recheck_due(user):
+                return
+
+            del self.probed_users[user]
+            self.log_routine("Checking %s again, %d hours after their last check.",
+                             (user, self.settings["recheck_hours"]))
 
         self.probed_users[user] = "requesting_stats"
+        self.checked_at.pop(user, None)
+        self.checked_at[user] = time.monotonic()
+
+        while len(self.checked_at) > self.MAX_REMEMBERED_USERS * 5:
+            self.checked_at.popitem(last=False)
 
         # Username patterns don't need share stats, so check right away
         if self.check_username(user):
@@ -2818,6 +4914,29 @@ class Plugin(BasePlugin):
         self.core.users.request_user_stats(user)
 
     MAX_REMEMBERED_USERS = 1000
+
+    def punish_no_share_list(self, user, num_files, num_folders):
+        counts = "%d files / %d folders" % (num_files, num_folders)
+        self.last_counts[user] = (num_files, num_folders)
+        self.punish(user, "Share list didn't arrive (%s)" % counts, "%s · share list didn't arrive" % counts,
+                    timed=True)
+
+    def is_recheck_due(self, user):
+        """True if a user who passed was last checked longer ago than the recheck time."""
+
+        hours = self.settings["recheck_hours"]
+
+        if hours <= 0 or self.probed_users.get(user) != "okay":
+            return False
+
+        checked_at = self.checked_at.get(user)
+
+        if checked_at is None:
+            # Passed without downloading first (e.g. browsed), so count from now
+            self.checked_at[user] = time.monotonic()
+            return False
+
+        return time.monotonic() - checked_at >= hours * 3600
 
     def remember_request(self, user, virtual_path):
         if not virtual_path:
@@ -2854,11 +4973,24 @@ class Plugin(BasePlugin):
         return "/".join(virtual_path.replace("\\", "/").rstrip("/").split("/")[-2:])
 
     def user_stats_notification(self, user, stats):
+        source = stats.get("source", "server")
+
+        if source == "peer" and self.share_list_hooked:
+            # on_share_list handles it, with public and locked folders apart
+            return
+
+        # Only known once their share list was downloaded, by us or by browsing them
+        shared_size = stats.get("shared_size") if source == "peer" else None
+
+        if shared_size is not None:
+            self.record_share_size(user, shared_size, stats.get("files") or 0, stats.get("dirs") or 0)
+
         self.check_user(
             user,
             num_files=stats.get("files", 0),
             num_folders=stats.get("dirs", 0),
-            source=stats.get("source", "server")
+            source=source,
+            shared_size=shared_size
         )
 
     # Minimum speed check #
