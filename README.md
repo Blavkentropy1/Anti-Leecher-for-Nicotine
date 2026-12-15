@@ -94,7 +94,7 @@ What happened to everyone who requested files from you, for **Today**, the last 
 
 - **One bar split by result:** Sharers, Leechers, Mostly private, Spoofed, Suspicious shares and Bots. Hover over a part for the exact number.
 - **The figures beside it:** how many users had each result, and what share of the total that is.
-- **Share counts of suspicious and spoofed users,** most common first, e.g. `1000 files / 50 folders: 10 users`. Useful for spotting new fake-share patterns to add.
+- **Share counts of everyone but sharers,** grouped by result (Leechers, Mostly private, Spoofed, Suspicious shares, Bots), the 10 most common in each, e.g. `1000 files / 50 folders: 10 users`. Useful for spotting new fake-share patterns to add, and seeing what leechers share.
 
 Each user counts once, with the result of their latest check. Buddies and users you ban by hand aren't counted. **Reset Statistics…** clears the figures without touching bans or History. Statistics can be turned off on the **Other** page.
 
@@ -180,6 +180,7 @@ If a Nicotine+ update ever breaks the menu, the settings fall back to one long l
 |---|---|
 | Never ban | These users aren't checked at all, including the speed check. Adding someone lifts any ban the plugin gave them. |
 | Permanent bans | These users are banned forever, and sharing enough doesn't unban them. Removing a name here, unbanning them, or adding them to Never ban lets them back. |
+| Free folders | Anyone can download from these shared folders without being checked. Write the folder's name as other users see it (e.g. `Books`) or its full path on your computer (e.g. `/data/books`); subfolders count too. To keep a folder inside a free one checked, add it with `!` in front, e.g. `PDF` and `!PDF/Private`. **Choose from Your Shares…** under the list opens your shared folders as a tree with tick boxes, so you don't have to type any of this: tick a folder to free everything in it, open it and untick a folder inside to keep that one checked. A dash means some folders inside are set differently. Someone who only takes PDFs from `Books` is never checked, but asking for anything from another folder, such as `Music`, checks them as usual. The speed check still applies. |
 
 ### Ban timer
 

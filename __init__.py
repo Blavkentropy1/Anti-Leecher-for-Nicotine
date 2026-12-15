@@ -1171,7 +1171,8 @@ class StatsView:
         ("suspicious", "Suspicious shares", "#ee7fac", "#e24d8b"),
         ("bot", "Bots", "#008a17", "#0aac23"),
     )
-    PATTERN_OUTCOMES = ("suspicious", "spoofed")
+    # Share counts are listed for every result but sharers
+    PATTERN_OUTCOMES = ("leecher", "private", "spoofed", "suspicious", "bot")
     BAR_HEIGHT = 28
     GAP = 2         # between segments, in the background color
     RADIUS = 4      # rounded outer ends
@@ -1241,7 +1242,7 @@ class StatsView:
             for column, widget in enumerate((swatch, name, users, share)):
                 self.legend.attach(widget, column, row, 1, 1)
 
-        patterns_heading = Gtk.Label(label="Share counts of suspicious and spoofed users", xalign=0,
+        patterns_heading = Gtk.Label(label="Share counts of everyone but sharers", xalign=0,
                                      margin_top=12, visible=True)
         patterns_heading.get_style_context().add_class("heading")
         self.patterns = Gtk.Label(xalign=0, wrap=True, selectable=True, visible=True)
@@ -1412,13 +1413,125 @@ class StatsView:
             users_label.set_label(str(users))
             share_label.set_label(self.format_percent(users, total))
 
-        patterns = database.get_share_patterns(since, self.PATTERN_OUTCOMES)
-        self.patterns.set_label("\n".join(
-            "%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
-                                                  "" if row["users"] == 1 else "s")
-            for row in patterns) or "None yet.")
+        self.patterns.set_markup(self.share_counts_markup(since))
 
         self.bar.queue_draw()
+
+    def share_counts_markup(self, since):
+        """The most common share counts for each result but sharers, most common first."""
+
+        from html import escape
+
+        groups = []
+        labels = {outcome: label for outcome, label, _light, _dark in self.OUTCOMES}
+
+        for outcome in self.PATTERN_OUTCOMES:
+            rows = self.plugin.database.get_share_patterns(since, (outcome,))
+
+            if rows:
+                groups.append("<b>%s</b>\n%s" % (escape(labels[outcome]), "\n".join(
+                    "%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
+                                                          "" if row["users"] == 1 else "s")
+                    for row in rows)))
+
+        return "\n\n".join(groups) or "None yet."
+
+
+class FreeFolderPicker:
+    """The folders you share as a tree, with a tick box on each. Subfolders are read from
+    disk when a folder is opened. Ticking changes the Free folders entries kept here."""
+
+    FREE, PARTLY, NAME, VIRTUAL, REAL = range(5)
+
+    def __init__(self, plugin, shares, entries):
+        from gi.repository import Gtk
+
+        self.plugin = plugin
+        self.entries = [entry.strip() for entry in entries if entry.strip()]
+        self.store = Gtk.TreeStore(bool, bool, str, str, str)
+        self.view = Gtk.TreeView(model=self.store, headers_visible=False, visible=True)
+
+        toggle = Gtk.CellRendererToggle()
+        toggle.connect("toggled", self.on_toggled)
+        text = Gtk.CellRendererText()
+        column = Gtk.TreeViewColumn()
+        column.pack_start(toggle, False)
+        column.add_attribute(toggle, "active", self.FREE)
+        column.add_attribute(toggle, "inconsistent", self.PARTLY)
+        column.pack_start(text, True)
+        column.add_attribute(text, "text", self.NAME)
+        self.view.append_column(column)
+        self.view.connect("test-expand-row", self.on_expand)
+
+        self.widget = Gtk.ScrolledWindow(child=self.view, min_content_height=320, min_content_width=440,
+                                         hexpand=True, vexpand=True, visible=True)
+
+        for name, path in shares:
+            self.add_folder(None, "%s  (%s)" % (name, path), name, path)
+
+        self.refresh()
+
+    def add_folder(self, parent_iter, label, virtual_path, real_path):
+        iterator = self.store.append(parent_iter, [False, False, label, virtual_path, real_path])
+        # Empty row, so the folder gets an arrow. Its subfolders are read when it's opened.
+        self.store.append(iterator, [False, False, "", "", ""])
+
+    @staticmethod
+    def list_subfolders(path):
+        try:
+            with os.scandir(path) as entries:
+                names = [entry.name for entry in entries
+                         if not entry.name.startswith(".") and entry.is_dir()]
+        except OSError:
+            return []
+
+        return sorted(names, key=str.casefold)
+
+    def on_expand(self, _view, iterator, _path):
+        store = self.store
+        child = store.iter_children(iterator)
+
+        if child is None or store.get_value(child, self.VIRTUAL):
+            return False    # read already
+
+        virtual_path = store.get_value(iterator, self.VIRTUAL)
+        real_path = store.get_value(iterator, self.REAL)
+        names = self.list_subfolders(real_path)
+
+        for name in names:
+            self.add_folder(iterator, name, virtual_path + "/" + name, os.path.join(real_path, name))
+
+        store.remove(child)
+        self.refresh()
+        return not names    # nothing inside, so don't open it
+
+    def on_toggled(self, _renderer, path):
+        iterator = self.store.get_iter_from_string(str(path))
+        self.entries = self.plugin.set_folder_free(
+            self.entries, self.store.get_value(iterator, self.VIRTUAL),
+            self.store.get_value(iterator, self.REAL), not self.store.get_value(iterator, self.FREE))
+        self.refresh()
+
+    def refresh(self, iterator=None):
+        plugin = self.plugin
+        iterator = self.store.get_iter_first() if iterator is None else iterator
+
+        while iterator is not None:
+            virtual_path = self.store.get_value(iterator, self.VIRTUAL)
+
+            if virtual_path:
+                real_path = self.store.get_value(iterator, self.REAL)
+                partly = any(plugin.entry_inside(entry, virtual_path, real_path) for entry in self.entries)
+                self.store.set_value(iterator, self.FREE, plugin.is_free_file(virtual_path, real_path,
+                                                                              self.entries))
+                self.store.set_value(iterator, self.PARTLY, partly)
+
+                child = self.store.iter_children(iterator)
+
+                if child is not None:
+                    self.refresh(child)
+
+            iterator = self.store.iter_next(iterator)
 
 
 class SettingsForm:
@@ -1811,7 +1924,7 @@ class Plugin(BasePlugin):
         ("Basics", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
                     "auto_unban", "check_all_users", "recheck_hours",
                     "enable_sus_detector", "sus_pattern_1000_50", "send_message_to_leechers", "message")),
-        ("Lists", ("never_ban", "permanent_bans")),
+        ("Lists", ("never_ban", "permanent_bans", "free_folders")),
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
                        "leech_repeat_lengths", "forget_days")),
         ("Share checks", ("spoof_percent", "size_check", "size_min_gb", "size_check_timeout",
@@ -1892,6 +2005,14 @@ class Plugin(BasePlugin):
                             " it doesn't arrive in the time set on the Share checks page, they're"
                             " banned anyway.",
         "ban_circumvention": "Fake clients often add a file or two to get past the check.",
+        "free_folders": "Write the folder's name as other users see it (the name in Nicotine+'s"
+                        " Shares settings, e.g. Books), or its full path on your computer (e.g. "
+                        "/data/books). Subfolders are free too. Example: add Books, and someone "
+                        "who only takes PDFs from Books is never checked, but as soon as they ask "
+                        "for something from another folder, such as Music, they're checked as usual."
+                        " To keep a folder inside a free one checked, add it with ! in front "
+                        "(e.g. !Books/Private). Choose from Your Shares… does all this for you with"
+                        " tick boxes. The speed check on the Slow users page still applies.",
     }
 
     SETTINGS_HEADINGS = {
@@ -1905,6 +2026,7 @@ class Plugin(BasePlugin):
         "send_message_to_leechers": "Message",
         "never_ban": "Never ban",
         "permanent_bans": "Permanent bans",
+        "free_folders": "Free folders",
         "speed_require_threshold": "Threshold",
         "speed_unban": "Unban and message",
         "spoof_percent": "Spoofing",
@@ -1974,6 +2096,7 @@ class Plugin(BasePlugin):
             "never_ban": [],
             "never_ban_removed": False,
             "permanent_bans": [],
+            "free_folders": [],
             "size_check": False,
             "check_all_users": True,
             "spoof_percent": 50,
@@ -2139,6 +2262,11 @@ class Plugin(BasePlugin):
                 "description": "Ban these users forever. Sharing enough doesn't unban them. To "
                                "let someone back, remove their name here, unban them, or add them"
                                " to Never ban.",
+                "type": "list string"
+            },
+            "free_folders": {
+                "description": "Anyone can download from these shared folders without being "
+                               "checked",
                 "type": "list string"
             },
             "save_requests": {
@@ -2956,6 +3084,7 @@ class Plugin(BasePlugin):
     EXPORTED_LISTS = (
         ("never_ban", "Never ban"),
         ("permanent_bans", "permanent bans"),
+        ("free_folders", "free folders"),
         ("bot_username_prefixes", "bot names"),
         ("bot_username_patterns", "bot name patterns"),
         ("sus_custom_patterns", "suspicious share patterns"),
@@ -2993,6 +3122,68 @@ class Plugin(BasePlugin):
             add(row, widget)
 
         add(page, row)
+
+    # Free folders picker #
+
+    def build_free_folders_row(self, form, parent, page):
+        from gi.repository import Gtk
+
+        row = Gtk.Box(spacing=12, margin_end=12, visible=True)
+        label = Gtk.Label(label="Or pick them from the folders you share:", xalign=0, hexpand=True,
+                          visible=True)
+        button = Gtk.Button(label="Choose from Your Shares…", valign=Gtk.Align.CENTER, visible=True)
+        button.connect("clicked", self.on_choose_free_folders, form, parent)
+
+        add(row, label)
+        add(row, button)
+        add(page, row)
+
+    def get_public_shares(self):
+        """(name other users see, path on this computer) of every public shared folder."""
+
+        try:
+            shares = self.core.shares.get_shared_folders()[0]
+        except Exception:
+            shares = self.config.sections["transfers"]["shared"]
+
+        return [(share[0], share[1]) for share in shares if len(share) >= 2 and share[0]]
+
+    def on_choose_free_folders(self, _button, form, parent):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        shares = self.get_public_shares()
+
+        if not shares:
+            self.show_message(parent, "No Shared Folders",
+                              "You don't share any public folders yet. Add them in Nicotine+'s "
+                              "Preferences, under Shares.")
+            return
+
+        picker = FreeFolderPicker(self, shares, form.read("free_folders"))
+        dialog = OptionDialog(
+            parent=parent,
+            title="Free Folders",
+            message="Tick the folders anyone can download from without being checked. Ticking a "
+                    "folder ticks everything in it. Open a folder with the arrow and untick a "
+                    "folder inside it to keep that one checked. A dash means some folders inside "
+                    "are set differently. Click Apply afterwards to keep the change.",
+            buttons=[("cancel", "_Cancel"), ("ok", "_OK")],
+            callback=self.on_choose_free_folders_response,
+            callback_data=(form, picker)
+        )
+        add(dialog.container, picker.widget)
+        dialog.container.set_visible(True)
+        dialog.present()
+
+    def on_choose_free_folders_response(self, _dialog, _response_id, data):
+        form, picker = data
+        treeview = form.dialog.option_widgets["free_folders"]
+
+        for _row_id, iterator in list(treeview.iterators.items()):
+            if treeview.get_row_value(iterator, "description").strip() not in picker.entries:
+                treeview.remove_row(iterator)
+
+        self.add_list_entries(treeview, form.read("free_folders"), picker.entries)
 
     # Settings check #
 
@@ -3087,7 +3278,7 @@ class Plugin(BasePlugin):
         return problems
 
     # Lists of people you chose by hand, kept when resetting
-    KEPT_ON_RESET = ("detected_leechers", "never_ban", "permanent_bans")
+    KEPT_ON_RESET = ("detected_leechers", "never_ban", "permanent_bans", "free_folders")
 
     def build_reset_row(self, form, parent, page):
         from gi.repository import Gtk
@@ -3628,6 +3819,9 @@ class Plugin(BasePlugin):
                                      visible=True)
                     note.get_style_context().add_class("dim-label")
                     add(page, note)
+
+                if name == "free_folders":
+                    self.build_free_folders_row(form, parent, page)
 
             if title == self.BACKUP_PAGE:
                 self.build_backup_row(form, parent, page)
@@ -4588,7 +4782,105 @@ class Plugin(BasePlugin):
 
     # Notifications #
 
+    @staticmethod
+    def is_full_path(path):
+        """True for a path on your computer (/data/books, C:\\Books), False for a share name."""
+        return path.startswith(("/", "\\")) or path[1:2] == ":"
+
+    @staticmethod
+    def normalize_path(path):
+        return path.replace("\\", "/").strip().rstrip("/").casefold()
+
+    def entry_depth(self, entry, virtual_path, real_path):
+        """How many folders deep a path is below a Free folders entry: 0 if it's the entry's
+        folder itself, None if it isn't in that folder at all. An exception (!) entry is
+        matched like the folder it names."""
+
+        entry = entry.strip()
+
+        if entry.startswith("!"):
+            entry = entry[1:].strip()
+
+        if not entry:
+            return None
+
+        # Share names are matched against the path other users see (Books\\file.pdf),
+        # full paths against the file's path on this computer
+        path = real_path if self.is_full_path(entry) else virtual_path
+
+        if not path or not self.normalize_path(entry):
+            return None
+
+        return self.folder_depth(path, entry)
+
+    @classmethod
+    def folder_depth(cls, path, folder):
+        """How many folders deep path is inside folder (0 = the same), or None."""
+
+        path = cls.normalize_path(path)
+        folder = cls.normalize_path(folder)
+
+        if path == folder:
+            return 0
+
+        if folder and path.startswith(folder + "/"):
+            return path.count("/") - folder.count("/")
+
+        return None
+
+    def is_free_file(self, virtual_path, real_path, entries=None):
+        """True if the file is in one of the Free folders, which anyone can download from.
+        The entry for the closest folder decides, so !PDF/Private keeps that folder
+        checked even though PDF is free."""
+
+        closest = None    # (depth, is an exception)
+
+        for entry in self.settings["free_folders"] if entries is None else entries:
+            depth = self.entry_depth(entry, virtual_path, real_path)
+
+            if depth is None:
+                continue
+
+            exception = entry.strip().startswith("!")
+
+            # For the same folder named both ways, the exception wins
+            if closest is None or depth < closest[0] or (depth == closest[0] and exception):
+                closest = (depth, exception)
+
+        return closest is not None and not closest[1]
+
+    def set_folder_free(self, entries, virtual_path, real_path, free):
+        """Free folders entries with this folder, and everything in it, made free or not.
+        Entries for folders inside it are dropped, since it now decides for all of them."""
+
+        kept = [entry for entry in entries
+                if entry.strip() and self.entry_inside(entry, virtual_path, real_path) is None]
+
+        if self.is_free_file(virtual_path, real_path, kept) != free:
+            kept.append(virtual_path if free else "!" + virtual_path)
+
+        return kept
+
+    def entry_inside(self, entry, virtual_path, real_path):
+        """How many folders deep an entry's folder is inside this folder (0 = the folder
+        itself), or None if it's somewhere else."""
+
+        name = entry.strip()
+
+        if name.startswith("!"):
+            name = name[1:].strip()
+
+        if not name:
+            return None
+
+        folder = real_path if self.is_full_path(name) else virtual_path
+        return self.folder_depth(name, folder) if folder else None
+
     def upload_queued_notification(self, user, virtual_path, real_path):
+        if self.is_free_file(virtual_path, real_path):
+            # Anyone can have these, so this download doesn't start a check
+            return
+
         if self.settings["save_requests"] and not self.is_never_ban(user) and self.probed_users.get(user) != "okay":
             self.remember_request(user, virtual_path)
 
