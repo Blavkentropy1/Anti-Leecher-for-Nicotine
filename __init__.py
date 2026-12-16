@@ -1590,7 +1590,12 @@ class SettingsForm:
             if live == old_value:
                 continue
 
-            treeview = self.dialog.option_widgets[name]
+            treeview = self.dialog.option_widgets.get(name)
+
+            if treeview is None:
+                # Not on screen (the window shows another plugin's settings now)
+                continue
+
             shown = self.read(name)
             removed = set(old_value) - set(shown)
             added = set(shown) - set(old_value)
@@ -2930,6 +2935,10 @@ class Plugin(BasePlugin):
 
             # Leave the dialogs of other plugins alone
             if dialog.plugin_id != plugin.internal_name:
+                # The same window now shows another plugin's settings: our lists aren't in it any more
+                if plugin.dialog_form is not None and plugin.dialog_form.dialog is dialog:
+                    plugin.dialog_form = None
+
                 return
 
             plugin.dialog_form = None
@@ -3568,7 +3577,11 @@ class Plugin(BasePlugin):
 
         for view in (self.dialog_form, self.main_tab):
             if view is not None:
-                view.refresh(force)
+                # Only the display: a problem here mustn't stop a ban (or keep its window open)
+                try:
+                    view.refresh(force)
+                except Exception as error:
+                    self.log("Couldn't update the lists on screen: %s", error)
 
     # Chat commands #
 
