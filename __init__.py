@@ -4553,6 +4553,13 @@ class Plugin(BasePlugin):
             return
 
         if num_files >= self.settings["num_files"] and num_folders >= self.settings["num_folders"]:
+            if state == "processed_leecher" and source != "peer":
+                # Banned, and the server now shows enough. Its numbers include locked (private)
+                # files and can be spoofed, so only their share list can show they now share
+                # enough publicly. It decides when it arrives.
+                self.start_reform_check(user, num_files, num_folders)
+                return
+
             if (source != "peer" and self.settings["check_all_users"] and self.share_list_hooked
                     and state.startswith("requesting")):
                 # Let them download now and check their share list meanwhile. The size
@@ -4831,6 +4838,19 @@ class Plugin(BasePlugin):
                      (user, num_files, num_folders))
         self.core.userbrowse.request_user_shares(user)
 
+    def start_reform_check(self, user, num_files, num_folders):
+        """Download a banned user's share list to see if they now share enough. They stay
+        banned meanwhile, and if it doesn't arrive."""
+
+        if user in self.size_checks:
+            # Already waiting for it
+            return
+
+        self.size_checks[user] = (time.monotonic(), num_files, num_folders, "reform")
+        self.log_routine("Banned user %s now shows %d files / %d folders; checking their share list before "
+                         "unbanning…", (user, num_files, num_folders))
+        self.core.userbrowse.request_user_shares(user)
+
     def process_size_checks(self):
         """Ban users whose share list didn't arrive in time, e.g. offline or firewalled."""
 
@@ -4849,6 +4869,10 @@ class Plugin(BasePlugin):
             if kind == "recheck":
                 self.log("Recheck of %s: their share list didn't arrive (offline or firewalled?). "
                          "Nothing changes.", user)
+                continue
+
+            if kind == "reform":
+                self.log_routine("Share list of %s didn't arrive; they stay banned.", user)
                 continue
 
             if kind == "verify":
