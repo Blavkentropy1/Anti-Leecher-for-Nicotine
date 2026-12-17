@@ -275,12 +275,29 @@ class BanDatabase:
         return dict(self.connection.execute(
             "SELECT outcome, COUNT(*) FROM seen WHERE time >= ? GROUP BY outcome", (since,)).fetchall())
 
-    def get_share_patterns(self, since, outcomes, limit=10):
-        """Most common (files, folders, users) among users with these outcomes."""
-        return self.connection.execute(
-            "SELECT files, folders, COUNT(*) AS users FROM seen WHERE time >= ? AND outcome IN (%s) "
-            "GROUP BY files, folders ORDER BY users DESC, files LIMIT ?" % ", ".join("?" * len(outcomes)),
-            (since, *outcomes, limit)).fetchall()
+    def share_pattern_query(self, outcomes, times):
+        """Share counts that at least this many users had (1 or less = all)."""
+
+        query = ("SELECT files, folders, COUNT(*) AS users FROM seen WHERE time >= ? AND outcome IN (%s) "
+                 "GROUP BY files, folders" % ", ".join("?" * len(outcomes)))
+
+        if times > 1:
+            query += " HAVING COUNT(*) >= ?"
+            return query, (times,)
+
+        return query, ()
+
+    def get_share_patterns(self, since, outcomes, limit=10, times=1):
+        """Most common (files, folders, users) among users with these outcomes, optionally
+        only the share counts that at least this many users had."""
+
+        query, having = self.share_pattern_query(outcomes, times)
+        return self.connection.execute(query + " ORDER BY users DESC, files LIMIT ?",
+                                       (since, *outcomes, *having, limit)).fetchall()
+
+    def count_share_patterns(self, since, outcomes, times=1):
+        query, having = self.share_pattern_query(outcomes, times)
+        return self.connection.execute("SELECT COUNT(*) FROM (%s)" % query, (since, *outcomes, *having)).fetchone()[0]
 
     def clear_outcomes(self):
         self.changes += 1
@@ -341,6 +358,10 @@ class BanDatabase:
                 (SELECT reason FROM events e
                  WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'unbanned'
                  ORDER BY time DESC, rowid DESC LIMIT 1) AS unban_reason,
+                (SELECT MAX(time) FROM events e
+                 WHERE e.user = bans.user AND e.category = bans.category AND e.event = 'reformed') AS reformed_at,
+                (SELECT outcome FROM seen s WHERE s.user = bans.user) AS seen_outcome,
+                (SELECT time FROM seen s WHERE s.user = bans.user) AS seen_at,
                 ended.time AS ended_at
             FROM bans LEFT JOIN ended USING (user, category)
             ORDER BY MAX(COALESCE(last_caught, 0), COALESCE(ended_at, 0)) DESC, user
@@ -407,8 +428,14 @@ class UserList:
         # Without single click activation, Ctrl and Shift click select several rows like elsewhere
         self.list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, activate_on_single_click=False,
                                     visible=True)
+        # Nicotine+'s right-click menu attaches to the nearest Gtk.Box above the list and points
+        # at the click as measured in the list. This box scrolls with the list, so the two match:
+        # without it the menu was attached outside the scrolled area, and didn't open for rows
+        # you had to scroll down to.
+        self.list_holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
+        add(self.list_holder, self.list_box)
         self.scrolled_window = Gtk.ScrolledWindow(
-            child=self.list_box, hexpand=True, vexpand=True, min_content_height=125,
+            child=self.list_holder, hexpand=True, vexpand=True, min_content_height=125,
             hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True
         )
 
@@ -1010,6 +1037,24 @@ class HistoryView(UserList):
 
         return "unbanned"
 
+    def sharing_since(self, record, status):
+        """When a user who isn't banned now was last found sharing enough, if that was
+        after their last ban: a "Started sharing" event, or their latest check. None if
+        they're banned, haven't been checked since, or the latest check found otherwise."""
+
+        if status != "unbanned":
+            return None
+
+        last_caught = record["last_caught"] or 0
+        reformed_at = record["reformed_at"] or 0
+        seen_at = record["seen_at"] or 0
+
+        if seen_at and seen_at >= reformed_at:
+            # The latest check is newer: it decides
+            return seen_at if record["seen_outcome"] == "sharer" and seen_at > last_caught else None
+
+        return reformed_at if reformed_at > last_caught else None
+
     def matches_ban_number(self, record):
         if not self.ban_number:
             return True
@@ -1077,12 +1122,26 @@ class HistoryView(UserList):
         self.heading.set_markup("<big><b>%d</b></big> users in history" % len(users))
 
         statuses = {(record["user"], record["category"]): self.get_status(record) for record in records}
+        sharing = {}
+
+        for record in records:
+            key = (record["user"], record["category"])
+            since = self.sharing_since(record, statuses[key])
+
+            if since:
+                sharing[key] = since
 
         for status_filter, label in plugin.HISTORY_FILTERS:
-            count = sum(1 for status in statuses.values() if status_filter in ("all", status))
+            if status_filter == "sharing":
+                count = len(sharing)
+            else:
+                count = sum(1 for status in statuses.values() if status_filter in ("all", status))
+
             self.radios[status_filter].set_label("%s (%d)" % (label, count))
 
-        if self.status_filter != "all":
+        if self.status_filter == "sharing":
+            records = [record for record in records if (record["user"], record["category"]) in sharing]
+        elif self.status_filter != "all":
             records = [record for record in records
                        if statuses[record["user"], record["category"]] == self.status_filter]
 
@@ -1109,7 +1168,7 @@ class HistoryView(UserList):
                  record["unbanned_at"], record["unban_reason"], record["ended_at"],
                  tuple(requests.get(record["user"], ())),
                  plugin.format_share_info(sizes[record["user"]]) if record["user"] in sizes else None,
-                 record["note"])
+                 record["note"], sharing.get((record["user"], record["category"])))
                 for record in records]
 
         if keys != self.keys:
@@ -1118,7 +1177,7 @@ class HistoryView(UserList):
     def create_row(self, key):
         plugin = self.plugin
         (user, category, reason, _offences, active, expires_at, times, last_caught, unbanned_at,
-         unban_reason, ended_at, paths, shared_size, note) = key
+         unban_reason, ended_at, paths, shared_size, note, sharing_since) = key
 
         if shared_size is not None:
             reason = "%s · %s" % (reason, shared_size)
@@ -1137,6 +1196,9 @@ class HistoryView(UserList):
             status = "Unbanned %s" % plugin.format_time(ended_at)
         else:
             status = "Not banned"
+
+        if sharing_since:
+            status += " · Sharing now (checked %s)" % plugin.format_time(sharing_since)
 
         lines = ["%s · %s" % (caught, reason), status, self.wanted_line(paths)]
 
@@ -1173,6 +1235,11 @@ class StatsView:
     )
     # Share counts are listed for every result but sharers
     PATTERN_OUTCOMES = ("leecher", "private", "spoofed", "suspicious", "bot")
+    # Show only share counts that at least this many users had (1 = all)
+    TIMES = ((1, "All"),) + tuple((number, "Seen %d+ times" % number) for number in range(2, 11))
+    DEFAULT_TIMES = 2
+    PATTERN_ROWS = 10           # rows for each result with All
+    FILTERED_PATTERN_ROWS = 25  # and when only some are shown
     BAR_HEIGHT = 28
     GAP = 2         # between segments, in the background color
     RADIUS = 4      # rounded outer ends
@@ -1189,6 +1256,14 @@ class StatsView:
 
         if self.range not in dict(self.RANGES):
             self.range = "week"
+
+        try:
+            self.times = int(plugin.settings.get("stats_min_times", self.DEFAULT_TIMES))
+        except (TypeError, ValueError):
+            self.times = self.DEFAULT_TIMES
+
+        if self.times not in dict(self.TIMES):
+            self.times = self.DEFAULT_TIMES
 
         self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
         self.heading = Gtk.Label(xalign=0, wrap=True, visible=True)
@@ -1245,13 +1320,26 @@ class StatsView:
         patterns_heading = Gtk.Label(label="Share counts of everyone but sharers", xalign=0,
                                      margin_top=12, visible=True)
         patterns_heading.get_style_context().add_class("heading")
+
+        # Show only the share counts that this many users had
+        times_box = Gtk.Box(spacing=6, visible=True)
+        self.times_combo = Gtk.ComboBoxText(visible=True)
+
+        for number, label in self.TIMES:
+            self.times_combo.append(str(number), label)
+
+        self.times_combo.set_active_id(str(self.times))
+        self.times_combo.connect("changed", self.on_times)
+        add(times_box, Gtk.Label(label="Show:", visible=True))
+        add(times_box, self.times_combo)
+
         self.patterns = Gtk.Label(xalign=0, wrap=True, selectable=True, visible=True)
 
         reset_button = Gtk.Button(label="Reset Statistics…", halign=Gtk.Align.START, margin_top=12, visible=True)
         reset_button.connect("clicked", self.on_reset)
 
         for widget in (self.heading, self.summary, range_box, self.bar, self.legend, patterns_heading,
-                       self.patterns, reset_button):
+                       times_box, self.patterns, reset_button):
             add(self.widget, widget)
 
         self.refresh(force=True)
@@ -1364,6 +1452,15 @@ class StatsView:
             self.plugin.settings["stats_range"] = range_id
             self.refresh(force=True)
 
+    def on_times(self, combo):
+        try:
+            self.times = int(combo.get_active_id() or 1)
+        except ValueError:
+            self.times = 1
+
+        self.plugin.settings["stats_min_times"] = self.times
+        self.refresh(force=True)
+
     def on_reset(self, _button):
         from pynicotine.gtkgui.widgets.dialogs import OptionDialog
 
@@ -1387,7 +1484,7 @@ class StatsView:
         if database is None or (not force and not self.widget.get_mapped()):
             return
 
-        state = (database.changes, self.range, plugin.settings["record_stats"])
+        state = (database.changes, self.range, self.times, plugin.settings["record_stats"])
 
         if state == self.loaded and not force:
             return
@@ -1418,23 +1515,41 @@ class StatsView:
         self.bar.queue_draw()
 
     def share_counts_markup(self, since):
-        """The most common share counts for each result but sharers, most common first."""
+        """The most common share counts for each result but sharers, most common first,
+        only those that at least self.times users had."""
 
         from html import escape
 
         groups = []
         labels = {outcome: label for outcome, label, _light, _dark in self.OUTCOMES}
+        times = getattr(self, "times", 1)
+        filtered = times > 1
+        limit = self.FILTERED_PATTERN_ROWS if filtered else self.PATTERN_ROWS
 
         for outcome in self.PATTERN_OUTCOMES:
-            rows = self.plugin.database.get_share_patterns(since, (outcome,))
+            rows = self.plugin.database.get_share_patterns(since, (outcome,), limit=limit, times=times)
 
-            if rows:
-                groups.append("<b>%s</b>\n%s" % (escape(labels[outcome]), "\n".join(
-                    "%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
-                                                          "" if row["users"] == 1 else "s")
-                    for row in rows)))
+            if not rows:
+                continue
 
-        return "\n\n".join(groups) or "None yet."
+            lines = ["%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
+                                                           "" if row["users"] == 1 else "s") for row in rows]
+
+            if filtered:
+                more = self.plugin.database.count_share_patterns(since, (outcome,), times) - len(rows)
+
+                if more > 0:
+                    lines.append("<i>…and %d more</i>" % more)
+
+            groups.append("<b>%s</b>\n%s" % (escape(labels[outcome]), "\n".join(lines)))
+
+        if groups:
+            return "\n\n".join(groups)
+
+        if filtered:
+            return "None %s." % escape(dict(self.TIMES)[times].lower())
+
+        return "None yet."
 
 
 class FreeFolderPicker:
@@ -1905,6 +2020,7 @@ class Plugin(BasePlugin):
         ("timed", "Timer"),
         ("permanent", "Permanent"),
         ("unbanned", "Unbanned"),
+        ("sharing", "Now sharing"),
     )
 
     # Sort orders on the history page
@@ -2089,6 +2205,7 @@ class Plugin(BasePlugin):
             "recheck_hours": 24,
             "ban_no_share_list": False,
             "stats_range": "week",
+            "stats_min_times": 2,
             "list_filter": "all",
             "list_ban_number": 0,
             "list_sort": "unban",
@@ -3105,7 +3222,7 @@ class Plugin(BasePlugin):
     # Not exported: who is banned lives in the database, which is backed up separately
     NOT_EXPORTED = ("detected_leechers",)
     # Settings without an option on any page, also exported
-    HIDDEN_EXPORTED = ("show_advanced", "stats_range", "list_filter", "list_ban_number", "list_sort",
+    HIDDEN_EXPORTED = ("show_advanced", "stats_range", "stats_min_times", "list_filter", "list_ban_number", "list_sort",
                        "history_filter", "history_ban_number", "history_sort")
 
     def build_backup_row(self, form, parent, page):
