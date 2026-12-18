@@ -396,6 +396,26 @@ class BanDatabase:
         return count
 
 
+def share_list_folders(msg):
+    """(public folders, private folders) of a share list, each [(folder path, files)]:
+    list and privatelist up to Nicotine+ 3.3, public_folders and private_folders from 3.4."""
+
+    if hasattr(msg, "public_folders"):
+        return msg.public_folders or [], getattr(msg, "private_folders", None) or []
+
+    return msg.list or [], getattr(msg, "privatelist", None) or []
+
+
+def file_size(entry):
+    """Size of a file in a share list: a tuple (code, path, size, ...) up to Nicotine+ 3.3,
+    a SharedFile from 3.4."""
+
+    if isinstance(entry, (tuple, list)):
+        return entry[2] or 0
+
+    return getattr(entry, "size", 0) or 0
+
+
 def dialog_plugin(dialog):
     """Which plugin a settings dialog shows: plugin_id up to Nicotine+ 3.3, plugin_name from 3.4."""
     return getattr(dialog, "plugin_id", None) or getattr(dialog, "plugin_name", None)
@@ -4844,17 +4864,14 @@ class Plugin(BasePlugin):
         if self.database is None or not user:
             return
 
-        public_files = public_size = 0
-
-        for _folder_path, files in msg.list:
-            public_files += len(files)
-            public_size += sum(file_info[2] for file_info in files)
-
-        private_folders = len(msg.privatelist)
-        private_files = sum(len(files) for _folder_path, files in msg.privatelist)
+        public, private = share_list_folders(msg)
+        public_files = sum(len(files) for _folder_path, files in public)
+        public_size = sum(file_size(entry) for _folder_path, files in public for entry in files)
+        private_folders = len(private)
+        private_files = sum(len(files) for _folder_path, files in private)
 
         try:
-            self.check_share_list(user, public_files, len(msg.list), public_size, private_files, private_folders)
+            self.check_share_list(user, public_files, len(public), public_size, private_files, private_folders)
         except Exception as error:
             self.log("Couldn't check the share list of %s: %s", (user, error))
 
