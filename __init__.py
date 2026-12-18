@@ -23,6 +23,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import copy
+import inspect
 import json
 import os
 import re
@@ -406,6 +407,115 @@ def dialog_options(dialog):
     return getattr(dialog, "plugin_settings", None) or getattr(dialog, "plugin_metasettings", None) or {}
 
 
+def find_application():
+    """The running Nicotine+ window application, or None (headless mode)."""
+
+    module = sys.modules.get("pynicotine.gtkgui.application")
+
+    if module is None:
+        return None
+
+    return next(
+        (owner for callbacks in events._callbacks.values()  # pylint: disable=protected-access
+         for owner in (getattr(callback, "__self__", None) for callback in callbacks)
+         if isinstance(owner, module.Application)), None
+    )
+
+
+def dialog_owner(dialog_class, parent):
+    """Who owns a Nicotine+ dialog or file chooser, as the keyword its class expects: the
+    window as parent= up to Nicotine+ 3.3, the application as application= from 3.4
+    (passing parent= there crashes Nicotine+ with a TypeError)."""
+
+    for klass in inspect.getmro(dialog_class):
+        init = klass.__dict__.get("__init__")
+
+        if init is None:
+            continue
+
+        try:
+            parameters = inspect.signature(init).parameters
+        except (TypeError, ValueError):
+            continue
+
+        if "application" in parameters:
+            return {"application": find_application() or getattr(parent, "application", None)}
+
+        if "parent" in parameters:
+            return {"parent": parent}
+
+        # OptionDialog and EntryDialog take *args, **kwargs: their base class decides
+
+    return {"parent": parent}
+
+
+SNAPSHOT_AREA = None    # the widget class snapshot_area() makes, once
+
+
+def snapshot_area_class():
+    from gi.repository import GObject, Gdk, Graphene, Gsk, Gtk
+
+    # A new type name if it's taken: the plugin can be loaded again in the same Nicotine+
+    name, number = "AntiLeecherSnapshotArea", 1
+
+    while True:
+        try:
+            GObject.type_from_name(name)
+        except RuntimeError:
+            break                       # not taken
+
+        number += 1
+        name = "AntiLeecherSnapshotArea%d" % number
+
+    # A class statement: type() would skip PyGObject's set-up and do_snapshot never runs
+    class SnapshotArea(Gtk.Widget):
+        __gtype_name__ = name
+
+        def do_snapshot(self, snapshot):
+            height = self.get_height()
+
+            for x, width, color, start, end in self.draw(self.get_width(), height):
+                # Keep the struct, not what init() returns: that can be a copy of freed memory
+                rect = Graphene.Rect()
+                rect.init(x, 0, width, height)
+                rgba = Gdk.RGBA()
+                rgba.parse(color)
+
+                if not start and not end:
+                    snapshot.append_color(rgba, rect)
+                    continue
+
+                corner = [Graphene.Size() for _radius in (start, end)]
+
+                for size, radius in zip(corner, (start, end)):
+                    size.init(radius, radius)
+
+                rounded = Gsk.RoundedRect()
+                rounded.init(rect, corner[0], corner[1], corner[1], corner[0])
+                snapshot.push_rounded_clip(rounded)
+                snapshot.append_color(rgba, rect)
+                snapshot.pop()
+
+    return SnapshotArea
+
+
+def snapshot_area(draw):
+    """GTK 4: a widget that draws itself with GTK's own snapshot API, not cairo. A drawing
+    function would get a cairo context, and some builds can't hand one to Python (Nicotine+
+    3.4 on Windows: "Couldn't find foreign struct converter for 'cairo.Context'", and
+    Nicotine+ quits). draw(width, height) returns [(x, width, "#rrggbb", radius at the
+    start, radius at the end)]: full-height rectangles, with rounded ends if asked."""
+
+    global SNAPSHOT_AREA
+
+    if SNAPSHOT_AREA is None:
+        SNAPSHOT_AREA = snapshot_area_class()
+
+    area = SNAPSHOT_AREA()
+    area.draw = draw
+    return area
+
+
 def add(box, widget):
     # GTK 4 / GTK 3
     (box.append if hasattr(box, "append") else box.add)(widget)
@@ -606,7 +716,13 @@ class UserList:
         self.menu_users = self.get_selected_users() or [user]
 
         menu.set_user(user)
-        menu.toggle_user_items()
+
+        try:
+            menu.toggle_user_items()
+        except KeyError:
+            # Nicotine+ 3.4 dev adds the submenu as "Plugin A_ctions" but looks it up as
+            # "P_lugin Actions". The ban/ignore items are already set by then, so carry on.
+            menu.editing = False
 
         plugin = self.plugin
         menu.actions["Recheck"].set_enabled(plugin.share_list_hooked)
@@ -633,7 +749,7 @@ class UserList:
         who = users[0] if len(users) == 1 else "these %d users" % len(users)
 
         EntryDialog(
-            parent=self.parent,
+            **dialog_owner(EntryDialog, self.parent),
             title="Note",
             message="Note for %s, shown under their status on the right. Leave it empty to remove it." % who,
             default=record["note"],
@@ -669,7 +785,7 @@ class UserList:
         choices = plugin.get_ban_choices()
         labels = dict(choices)
         dialog = EntryDialog(
-            parent=self.parent,
+            **dialog_owner(EntryDialog, self.parent),
             title="Ban a User",
             message="Who do you want to ban, and which ban should it be? Their next ban is picked for "
                     "you. Choosing a ban for someone who is already banned changes their ban. To ban "
@@ -864,7 +980,7 @@ class BanListView(UserList):
             return
 
         OptionDialog(
-            parent=self.parent,
+            **dialog_owner(OptionDialog, self.parent),
             title="Unban All",
             message=message % len(users),
             destructive_response_id="ok",
@@ -1292,15 +1408,17 @@ class StatsView:
             group = group or radio
             add(range_box, radio)
 
-        self.bar = Gtk.DrawingArea(hexpand=True, has_tooltip=True, visible=True)
-        self.bar.set_size_request(-1, self.BAR_HEIGHT)
-
         if Gtk.get_major_version() >= 4:
-            self.bar.set_draw_func(lambda _area, cr, width, height: self.draw_bar(cr, width, height))
+            self.bar = snapshot_area(lambda width, _height: self.bar_segments(width))
         else:
+            self.bar = Gtk.DrawingArea()
             self.bar.connect("draw", lambda area, cr: self.draw_bar(
                 cr, area.get_allocated_width(), area.get_allocated_height()))
 
+        self.bar.set_hexpand(True)
+        self.bar.set_has_tooltip(True)
+        self.bar.set_visible(True)
+        self.bar.set_size_request(-1, self.BAR_HEIGHT)
         self.bar.connect("query-tooltip", self.on_query_tooltip)
 
         # The figures for each part, which also tell the parts apart without color
@@ -1308,14 +1426,13 @@ class StatsView:
         self.legend_labels = {}
 
         for row, (outcome, label, light, dark) in enumerate(self.OUTCOMES):
-            swatch = Gtk.DrawingArea(valign=Gtk.Align.CENTER, visible=True)
-            swatch.set_size_request(12, 12)
             colors = (light, dark)
 
             if Gtk.get_major_version() >= 4:
-                swatch.set_draw_func(lambda area, cr, width, height, colors=colors:
-                                     self.draw_swatch(area, cr, width, height, colors))
+                swatch = snapshot_area(lambda width, _height, colors=colors:
+                                       [(0, width, self.color(colors), 2, 2)])
             else:
+                swatch = Gtk.DrawingArea()
                 swatch.connect("draw", lambda area, cr, colors=colors: self.draw_swatch(
                     area, cr, area.get_allocated_width(), area.get_allocated_height(), colors))
 
@@ -1324,6 +1441,10 @@ class StatsView:
             share = Gtk.Label(xalign=1, visible=True)
             share.get_style_context().add_class("dim-label")
             self.legend_labels[outcome] = (users, share)
+
+            swatch.set_valign(Gtk.Align.CENTER)
+            swatch.set_visible(True)
+            swatch.set_size_request(12, 12)
 
             for column, widget in enumerate((swatch, name, users, share)):
                 self.legend.attach(widget, column, row, 1, 1)
@@ -1371,8 +1492,12 @@ class StatsView:
     def hex_to_rgb(value):
         return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
+    def color(self, colors):
+        """The (light, dark) color for the theme."""
+        return colors[1] if self.is_dark() else colors[0]
+
     def draw_swatch(self, _area, cr, width, height, colors):
-        cr.set_source_rgb(*self.hex_to_rgb(colors[1] if self.is_dark() else colors[0]))
+        cr.set_source_rgb(*self.hex_to_rgb(self.color(colors)))
         self.rounded_rectangle(cr, 0, 0, width, height, 2, True, True)
         cr.fill()
 
@@ -1407,13 +1532,17 @@ class StatsView:
 
         cr.close_path()
 
-    def draw_bar(self, cr, width, height):
+    def bar_segments(self, width):
+        """The bar's parts as [(x, width, color, radius at the start, radius at the end)],
+        a gap between them; also remembered in self.spans for the tooltips."""
+
         self.spans = []
+        segments = []
         parts = [part for part in self.counts if part[4]]
         total = sum(part[4] for part in parts)
 
         if not total:
-            return
+            return segments
 
         dark = self.is_dark()
         available = width - self.GAP * (len(parts) - 1)
@@ -1421,11 +1550,19 @@ class StatsView:
 
         for index, (_outcome, label, light, dark_color, users) in enumerate(parts):
             part_width = max(available * users / total, 1.0)
-            cr.set_source_rgb(*self.hex_to_rgb(dark_color if dark else light))
-            self.rounded_rectangle(cr, x, 0, part_width, height, self.RADIUS, index == 0, index == len(parts) - 1)
-            cr.fill()
+            segments.append((x, part_width, dark_color if dark else light,
+                             self.RADIUS if index == 0 else 0, self.RADIUS if index == len(parts) - 1 else 0))
             self.spans.append((x, x + part_width + self.GAP, label, users))
             x += part_width + self.GAP
+
+        return segments
+
+    def draw_bar(self, cr, width, height):
+        """GTK 3"""
+        for x, part_width, color, start, end in self.bar_segments(width):
+            cr.set_source_rgb(*self.hex_to_rgb(color))
+            self.rounded_rectangle(cr, x, 0, part_width, height, self.RADIUS, bool(start), bool(end))
+            cr.fill()
 
     def on_query_tooltip(self, _widget, pos_x, _pos_y, _keyboard_mode, tooltip):
         total = sum(part[4] for part in self.counts)
@@ -1476,7 +1613,7 @@ class StatsView:
         from pynicotine.gtkgui.widgets.dialogs import OptionDialog
 
         OptionDialog(
-            parent=self.parent,
+            **dialog_owner(OptionDialog, self.parent),
             title="Reset Statistics",
             message="Forget the results of every user checked so far? Bans and history are kept.",
             destructive_response_id="ok",
@@ -3299,7 +3436,7 @@ class Plugin(BasePlugin):
 
         picker = FreeFolderPicker(self, shares, form.read("free_folders"))
         dialog = OptionDialog(
-            parent=parent,
+            **dialog_owner(OptionDialog, parent),
             title="Free Folders",
             message="Tick the folders anyone can download from without being checked. Ticking a "
                     "folder ticks everything in it. Open a folder with the arrow and untick a "
@@ -3409,11 +3546,67 @@ class Plugin(BasePlugin):
                     "Ban timer: \"%s\" in their next bans isn't understood and is skipped. Use for "
                     "example 7d, 30d, 90d or permanent." % ", ".join(invalid))
 
+        # Text fields that should hold a number: anything else counts as 0, which can mean
+        # "forever" (a typo like "2h" would make every timed ban permanent)
+        unban_time = values.get("leech_unban_time")
+
+        if values.get("leech_unban") and (not self._is_number(unban_time) or self._to_float(unban_time) < 0):
+            problems.append(
+                "Ban timer: \"%s\" isn't a number of 0 or more, so bans last forever. Write just the "
+                "number (e.g. 1) and pick minutes or hours below it, or 0 to ban forever on purpose."
+                % str(unban_time if unban_time is not None else "").strip())
+
         if values.get("speed_ban") or values.get("speed_ignore"):
             if self._to_float(values.get("speed_min", 0)) <= 0:
                 problems.append("Slow users: the slowest speed allowed is 0, so nobody is too slow.")
 
+            if self._to_float(values.get("speed_period", 0)) <= 0:
+                problems.append(
+                    "Slow users: \"Measure their average speed over\" must be a number above 0, so the "
+                    "speed check is off.")
+
+            if values.get("speed_require_threshold") and not self._is_number(values.get("speed_min_size")):
+                problems.append(
+                    "Slow users: \"%s\" queued in total isn't a number, so it counts as 0."
+                    % str(values.get("speed_min_size", "")).strip())
+
+            if values.get("speed_unban") and not self._is_number(values.get("speed_unban_time")):
+                problems.append(
+                    "Slow users: \"%s\" in \"Unban them after\" isn't a number, so slow users stay banned."
+                    % str(values.get("speed_unban_time", "")).strip())
+
+        if values.get("enable_sus_detector"):
+            invalid = [entry for entry in values.get("sus_custom_patterns") or []
+                       if not re.fullmatch(r"\d+/\d+", str(entry).replace(" ", ""))]
+
+            if invalid:
+                problems.append(
+                    "Suspicious shares: \"%s\" isn't understood and is skipped. Write the counts as "
+                    "files/folders, e.g. 1500/75." % "\", \"".join(invalid))
+
+        invalid = []
+
+        for entry in values.get("bot_username_patterns") or []:
+            try:
+                re.compile(str(entry).strip())
+            except re.error:
+                invalid.append(str(entry))
+
+        if invalid:
+            problems.append(
+                "Bots: the pattern \"%s\" isn't a valid regular expression and is skipped."
+                % "\", \"".join(invalid))
+
         return problems
+
+    @staticmethod
+    def _is_number(value):
+        try:
+            float(str(value).strip().replace(",", "."))
+        except (TypeError, ValueError):
+            return False
+
+        return True
 
     # Lists of people you chose by hand, kept when resetting
     KEPT_ON_RESET = ("detected_leechers", "never_ban", "permanent_bans", "free_folders")
@@ -3438,7 +3631,7 @@ class Plugin(BasePlugin):
         from pynicotine.gtkgui.widgets.dialogs import OptionDialog
 
         OptionDialog(
-            parent=parent,
+            **dialog_owner(OptionDialog, parent),
             title="Reset to Defaults",
             message="Put every option on every page back to the recommended setup? Your Never ban and "
                     "Permanent bans lists, bans and history are kept. You can look through the pages "
@@ -3483,13 +3676,14 @@ class Plugin(BasePlugin):
 
     def show_message(self, parent, title, message):
         from pynicotine.gtkgui.widgets.dialogs import MessageDialog
-        MessageDialog(parent=parent, title=title, message=message).present()
+        MessageDialog(**dialog_owner(MessageDialog, parent), title=title, message=message).present()
 
     def on_export(self, _button, form, parent):
         from pynicotine.gtkgui.widgets.filechooser import FileChooserSave
 
         FileChooserSave(
-            parent=parent, callback=self.on_export_selected, callback_data=(form, parent),
+            **dialog_owner(FileChooserSave, parent),
+            callback=self.on_export_selected, callback_data=(form, parent),
             title="Export Anti-Leecher Settings", initial_file="anti-leecher-settings.json"
         ).present()
 
@@ -3570,7 +3764,8 @@ class Plugin(BasePlugin):
         from pynicotine.gtkgui.widgets.filechooser import FileChooser
 
         FileChooser(
-            parent=parent, callback=self.on_import_selected, callback_data=(form, parent),
+            **dialog_owner(FileChooser, parent),
+            callback=self.on_import_selected, callback_data=(form, parent),
             title="Import Anti-Leecher Settings"
         ).present()
 
