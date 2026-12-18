@@ -1,3 +1,6 @@
+[!WARNING]
+> **Nicotine+ 3.4 (development builds, e.g. 3.4.0.dev2):** support is new and may not be stable yet. 3.4 changed parts of Nicotine+ the plugin relies on, and later 3.4 builds may change more. The settings window, Statistics, dialogs, the right-click menu and share list checks have been fixed and tested, but not yet over a long time with real traffic. If Nicotine+ shows an error or quits, please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues) with the error text. Nicotine+ 3.3 is the tested and recommended version.
+
 ## What is this?
 
 A **personal plugin** for [Nicotine+](https://github.com/Nicotine-Plus/nicotine-plus).
