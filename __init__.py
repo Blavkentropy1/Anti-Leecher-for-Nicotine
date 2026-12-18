@@ -395,6 +395,17 @@ class BanDatabase:
         return count
 
 
+def dialog_plugin(dialog):
+    """Which plugin a settings dialog shows: plugin_id up to Nicotine+ 3.3, plugin_name from 3.4."""
+    return getattr(dialog, "plugin_id", None) or getattr(dialog, "plugin_name", None)
+
+
+def dialog_options(dialog):
+    """The option descriptions a settings dialog shows (plugin_settings up to 3.3,
+    plugin_metasettings from 3.4)."""
+    return getattr(dialog, "plugin_settings", None) or getattr(dialog, "plugin_metasettings", None) or {}
+
+
 def add(box, widget):
     # GTK 4 / GTK 3
     (box.append if hasattr(box, "append") else box.add)(widget)
@@ -1855,8 +1866,9 @@ class MainTab:
         self.dialog_widget = dialog.widget
         dialog.widget = self.window.widget
         dialog.close = lambda *_args: None
-        dialog.plugin_id = self.plugin.internal_name
-        dialog.plugin_settings = self.plugin.metasettings
+        # Both spellings: plugin_id/plugin_settings up to Nicotine+ 3.3, plugin_name/plugin_metasettings from 3.4
+        dialog.plugin_id = dialog.plugin_name = self.plugin.internal_name
+        dialog.plugin_settings = dialog.plugin_metasettings = self.plugin.metasettings
         self.dialog = dialog
 
     def load(self):
@@ -3051,7 +3063,7 @@ class Plugin(BasePlugin):
             plugin.restore_dialog_size()
 
             # Leave the dialogs of other plugins alone
-            if dialog.plugin_id != plugin.internal_name:
+            if dialog_plugin(dialog) != plugin.internal_name:
                 # The same window now shows another plugin's settings: our lists aren't in it any more
                 if plugin.dialog_form is not None and plugin.dialog_form.dialog is dialog:
                     plugin.dialog_form = None
@@ -3072,7 +3084,7 @@ class Plugin(BasePlugin):
                 plugin.dialog_form = SettingsForm(plugin, dialog)
 
         def on_ok(dialog, *args, **kwargs):
-            if dialog.plugin_id != plugin.internal_name:
+            if dialog_plugin(dialog) != plugin.internal_name:
                 original_on_ok(dialog, *args, **kwargs)
                 return
 
@@ -3887,7 +3899,13 @@ class Plugin(BasePlugin):
         dialog = form.dialog
         container = dialog.primary_container
         rows = list(container)
-        names = [name for name, data in dialog.plugin_settings.items() if data.get("type")]
+        names = [name for name, data in dialog_options(dialog).items() if data.get("type")]
+
+        # Nicotine+ 3.4 puts the rows in a box per option group (one, as ours have no group)
+        if len(rows) == 1 and len(names) > 1 and len(list(rows[0])) == len(names):
+            dialog.primary_container.remove(rows[0])
+            container = rows[0]
+            rows = list(container)
 
         if len(rows) != len(names):
             raise RuntimeError("unexpected dialog layout")
