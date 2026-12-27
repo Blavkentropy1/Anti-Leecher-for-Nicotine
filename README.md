@@ -1,6 +1,3 @@
-> [!WARNING]
-> **Nicotine+ 3.4 (development builds, e.g. 3.4.0.dev2):** support is new and may not be stable yet. 3.4 changed parts of Nicotine+ the plugin relies on, and later 3.4 builds may change more. The settings window, Statistics, dialogs, the right-click menu and share list checks have been fixed and tested, but not yet over a long time with real traffic. If Nicotine+ shows an error or quits, please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues) with the error text. Nicotine+ 3.3 is the tested and recommended version.
-
 ## What is this?
 
 A **personal plugin** for [Nicotine+](https://github.com/Nicotine-Plus/nicotine-plus).
@@ -12,6 +9,7 @@ When someone queues a download from you, it checks how much they share. If it's 
 - **Fake shares.** Exact "filler" amounts used to get past share limits, like `1000 files / 50 folders`, plus your own patterns. Suspicious users are double-checked against their real share list before they're banned.
 - **Spoofed share counts.** Users whose real share list has far fewer files than they claim to the server.
 - **Private-only sharers.** Users whose shares are mostly locked (buddies-only) folders. Only public files count.
+- **Blocked folder structures (optional).** Users whose public files are nearly all in folders you list, by name or regular expression, e.g. only their downloads folder (`Downloads`, `Soulseek Downloads\complete`, …).
 - **Bots.** Usernames that start with known bot prefixes (like `slsk-`) or match your own patterns.
 - **Slow users (optional).** Users who download from you too slowly.
 
@@ -24,6 +22,9 @@ When someone queues a download from you, it checks how much they share. If it's 
 - **Buddies and your Never ban list are always safe.**
 
 It comes set up with a **recommended setup** that works for most people. The basics are on one page; the rest is hidden behind an **Advanced** switch.
+
+> [!WARNING]
+> **Nicotine+ 3.4 (development builds, e.g. 3.4.0.dev2):** support is new and may not be stable yet. 3.4 changed parts of Nicotine+ the plugin relies on, and later 3.4 builds may change more. The settings window, Statistics, dialogs, the right-click menu and share list checks have been fixed and tested, but not yet over a long time with real traffic. If Nicotine+ shows an error or quits, please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues) with the error text. Nicotine+ 3.3 is the tested and recommended version.
 
 ## Why?
 
@@ -74,6 +75,7 @@ Everyone the plugin has banned right now, with the reason, how many times they'v
 | Search | Filter by name, reason or file name. |
 | All / Timer / Permanent | Show everyone, only bans with a timer, or only permanent bans. |
 | Ban | Only show users on their 1st, 2nd, 3rd, or 4th-or-later ban. |
+| Reason | Only show users banned for one reason: Leecher, Mostly private, Spoofed, Suspicious shares, Folder structure, No share list (it didn't arrive in time), Bot, By hand, or Slow user. |
 | Sort by | Unban soonest, Most time left, Newest ban, Oldest ban, Most bans, or Name. |
 | Unban Selected | Unban the selected users straight away. |
 | Unban All… | Unban everyone the filter shows, after asking first. While you're searching it only unbans the users that match. |
@@ -83,11 +85,21 @@ The filter and sort choices are remembered after a restart.
 
 Selecting works like other apps: **click** selects one user, **Shift-click** selects a range, **Ctrl-click** adds or removes one, and **Ctrl+A** selects everyone. **Hover** over a user to see every file they tried to download (up to the 50 most recent).
 
+Colours: a red status and name is banned, amber is banned for a while, green is unbanned or sharing now, grey is paused or ended. The line under a name, why they were caught, uses the Statistics page's colours. The sidebar shows how many each list holds.
+
+Keyboard: **Ctrl+F** searches, **Ctrl+B** opens **Ban a User…**, **Delete** unbans the selected users (it asks first; on IP Blocks it unblocks them).
+
+The **⋯ More** menu holds **Unban All…**, **Export Bans…**, **Export Permanent Bans…**, **Import Bans…**, **Export Settings…**, **Import Settings…**, **Reset Statistics…** and **Reset Settings to Defaults…**.
+
+### Traders
+
+People who trade files but don't share them. Type a name and a note (e.g. *offered trades in chat*) and click **➕ Add Trader**. Everyone here is banned with the reason *Trader: trades files, doesn't share*, with no end date, for as long as they're on the list (banned, ignored and IP blocked as your Basics settings say). Change a note right in its row; **Remove** unbans them. The Never ban list always wins. **Export Traders…** saves only the traders, with their notes.
+
 ### History
 
 Everyone in the plugin's database, most recent first: whether they're a leecher or a slow user, how often they were caught and why, whether they're still banned, and when and why they were unbanned (timer ran out, unbanned by hand, started sharing, never ban list) or their ban was changed. **Hover** over a user for their full timeline and file list.
 
-Filter by **All / Timer / Permanent / Unbanned** and by ban number, and sort by Latest activity, Unban soonest, Most time left, Newest ban, Oldest ban, Recently unbanned, Most bans, or Name. The search finds names, reasons, unban reasons and file names. There's a **Ban a User…** button here too.
+Filter by **All / Timer / Permanent / Unbanned / Now sharing / Folder structure** and by ban number. **Folder structure** shows users banned by the folder structure check (Share checks page). The **Reason** dropdown shows users caught for one reason: Leecher, Mostly private, Spoofed, Suspicious shares, Folder structure, No share list (it didn't arrive in time), Bot, By hand, or Slow user. **Now sharing** shows users who aren't banned and were found sharing enough since their last ban (they started sharing, or their latest check passed); their row says *Sharing now (checked …)*. Users nobody has checked since their ban ended aren't included, as it isn't known yet. You can also sort by Latest activity, Unban soonest, Most time left, Newest ban, Oldest ban, Recently unbanned, Most bans, or Name. The search finds names, reasons, unban reasons and file names. There's a **Ban a User…** button here too.
 
 Users disappear from History once they're forgotten (see **Forgetting users** under [Ban timer](#ban-timer)).
 
@@ -98,6 +110,7 @@ What happened to everyone who requested files from you, for **Today**, the last 
 - **One bar split by result:** Sharers, Leechers, Mostly private, Spoofed, Suspicious shares and Bots. Hover over a part for the exact number.
 - **The figures beside it:** how many users had each result, and what share of the total that is.
 - **Share counts of everyone but sharers,** grouped by result (Leechers, Mostly private, Spoofed, Suspicious shares, Bots), the 10 most common in each, e.g. `1000 files / 50 folders: 10 users`. Useful for spotting new fake-share patterns to add, and seeing what leechers share.
+  - **Show** picks which share counts are listed: only those seen at least a number of times, i.e. that at least that many users had (*Seen 2+ times*, the default, up to *Seen 10+ times*), or *All*. Share counts many users have in common are often fake-share patterns. A filtered list shows up to 25 in each result, with "…and N more".
 
 Each user counts once, with the result of their latest check. Buddies and users you ban by hand aren't counted. **Reset Statistics…** clears the figures without touching bans or History. Statistics can be turned off on the **Other** page.
 
@@ -215,6 +228,9 @@ The count starts over when the user shares enough, when you unban them, when you
 | Let them download anyway if they share at least this many GB | `0` (default) means your minimums always win. Above `0`, people under your minimums who share big files are let through. |
 | Wait this many seconds for a share list | Users under your minimums or with suspicious shares are banned anyway if it doesn't arrive in time. |
 | Also ban users who meet the minimums if their share list doesn't arrive in time | Off by default. Fake clients often never send their share list, and since they can already download from you, a missing one is a warning sign. Honest users can miss it now and then (e.g. if they go offline), so they get your normal timed ban. Only works when every new user is checked or **Users who meet the minimums** is set. |
+| Ban users whose public files are mostly in these folders | **Folder structure.** Off by default. Counted as leechers, with the usual timed bans. Only checked when their share list is downloaded, so keep **Check every new user's share list** (Basics) on. |
+| Ban them if at least this % of their public files are in these folders | Default 90. |
+| Folder names, or re: and a regular expression | A plain name matches a whole folder name anywhere in the path, e.g. `complete` matches `Soulseek Downloads\complete\Artist\Album`, but not `Complete Albums`. An entry starting with `re:` is a [regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax) searched in the whole path, with `/` between folders: `re:^soulseek downloads/(in)?complete/` or `re:download` (any folder with "download" in its name). Neither is case-sensitive. Invalid patterns, and patterns that match every folder (like `re:.*`), are skipped. Default: Downloads, Download, Soulseek Downloads, Nicotine Downloads, complete, completed, incomplete, Received Files. Some honest users keep their whole library in a folder like these, so check **History** now and then. |
 | **Users who meet the minimums:** also check users with fewer than this many files / folders | Their share list is downloaded, and they're banned if they share less than the GB above. Does nothing while the GB is `0`, and can't be used while every new user is checked. |
 
 ### Suspicious shares (Advanced)
@@ -269,6 +285,15 @@ On the **Other** page (Advanced):
 - **Export…** saves every setting and list to a `.json` file, including changes you haven't applied yet. Tick **Also back up the ban database** to save a copy of the database (bans, timers, History, files wanted, share sizes) next to it.
 - **Import…** shows the file's settings in the pages and adds the list entries you don't have yet. Nothing is removed from your lists. Check the pages, then click **Apply** to keep them (or **Undo** to drop them). Files exported by older versions, which only held the lists, can be imported too.
 
+### Bans (CSV)
+
+In the **⋯ More** menu on Detected users:
+
+- **Export Bans…** saves everyone banned now to a `.csv` file, for a spreadsheet, a backup or to share with a friend: `user, kind, reason, ban number, ends, permanent, note`. **Export Permanent Bans…** saves only bans with no end date (not traders); **Export Traders…** on the Traders page only the traders.
+- **Import Bans…** bans everyone in such a file who isn't banned yet, with the same reason, ban number and end time; bans that have ended are skipped, and so is anyone on your Never ban list. A file you make yourself only needs a `user` column. A reason starting with *Trader* puts them on the Traders list.
+- **Community ban list:** [`community/ban-list.csv`](community/ban-list.csv) is a list maintained by the plugin's users; import it with **Import Bans…**. To suggest someone, [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues/new/choose) with the **Ban list submission** form: the username, the reason and what you saw. A maintainer checks each one before it's added. Lines starting with `#` in a bans file are notes and are skipped.
+- **Importing bans** (Lists page): **Add to my bans** keeps everyone you've banned; **Replace** unbans everyone who isn't in the file.
+
 To restore a database backup: turn the plugin off, replace `anti_leecher.db` in your Nicotine+ data folder with the backup, and turn the plugin on again.
 
 ## Where your data is kept
@@ -286,7 +311,12 @@ Your settings are saved by Nicotine+ in its own config file, like any other plug
 
 ## Compatibility
 
-Tested with Nicotine+ 3.3.11 on Linux (GTK 4). Windows, macOS and GTK 3 haven't been tested yet; please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues) if something doesn't work.
+| Nicotine+ | Status |
+|---|---|
+| **3.3** | Tested with 3.3.11 on Linux (GTK 4). Recommended. |
+| **3.4 development builds** | Works with 3.4.0.dev2 (tested on the Windows portable build, GTK 4), but **may not be stable**: 3.4 isn't finished, and each new build can change things the plugin relies on. |
+
+macOS and GTK 3 haven't been tested yet. Please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues), with the error text if there is one, if something doesn't work.
 
 Nicotine+ has no official way for plugins to add a tab or a settings menu, so the plugin adds them itself. If a Nicotine+ update breaks that, the plugin logs a message and keeps working: banning, timers and chat commands carry on, and the settings fall back to Nicotine+'s normal list in **Preferences → Plugins**.
 

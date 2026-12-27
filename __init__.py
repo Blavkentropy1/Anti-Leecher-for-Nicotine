@@ -24,6 +24,7 @@
 
 import copy
 import inspect
+import csv
 import json
 import os
 import re
@@ -406,6 +407,72 @@ def share_list_folders(msg):
     return msg.list or [], getattr(msg, "privatelist", None) or []
 
 
+FOLDER_PATTERN_PREFIX = "re:"
+
+
+def folder_rules(names):
+    """The folder structure entries as (label, matcher), and the ones skipped as (entry, why).
+    A plain entry is a folder name, matched whole against each part of the path, not
+    case-sensitive. An entry starting with "re:" is a regular expression searched in the whole
+    path (with / between folders), not case-sensitive."""
+
+    rules, skipped = [], []
+
+    for entry in names:
+        entry = str(entry or "").strip()
+
+        if not entry:
+            continue
+
+        if entry.lower().startswith(FOLDER_PATTERN_PREFIX):
+            pattern = entry[len(FOLDER_PATTERN_PREFIX):].strip()
+
+            try:
+                regex = re.compile(pattern, re.IGNORECASE)
+            except re.error as error:
+                skipped.append((entry, "isn't a valid regular expression (%s)" % error))
+                continue
+
+            if not pattern or regex.search(""):
+                # e.g. ".*" would match every share
+                skipped.append((entry, "matches every folder"))
+                continue
+
+            rules.append((entry, lambda path, _parts, regex=regex: regex.search(path) is not None))
+        else:
+            name = entry.lower()
+            rules.append((entry, lambda _path, parts, name=name: name in parts))
+
+    return rules, skipped
+
+
+def downloads_share(folders, names):
+    """How much of a share list is in the blocked folder structures: (fraction of its files,
+    the entry that matched most files). See folder_rules for how entries match, e.g.
+    "Soulseek Downloads\\complete\\Artist\\Album" matches "complete" and "re:/complete/"."""
+
+    rules, _skipped = folder_rules(names)
+    total = inside = 0
+    found = {}
+
+    for folder_path, files in folders:
+        count = len(files)
+        total += count
+        parts = [part.strip() for part in re.split(r"[\\/]", folder_path or "") if part.strip()]
+        path = "/".join(parts)
+        lowered = {part.lower() for part in parts}
+        match = next((label for label, matches in rules if matches(path, lowered)), None)
+
+        if match is not None:
+            inside += count
+            found[match] = found.get(match, 0) + count
+
+    if not total or not inside:
+        return 0.0, None
+
+    return inside / total, max(found, key=found.get)
+
+
 def file_size(entry):
     """Size of a file in a share list: a tuple (code, path, size, ...) up to Nicotine+ 3.3,
     a SharedFile from 3.4."""
@@ -417,8 +484,152 @@ def file_size(entry):
 
 
 def dialog_plugin(dialog):
-    """Which plugin a settings dialog shows: plugin_id up to Nicotine+ 3.3, plugin_name from 3.4."""
+    """Which plugin a settings window shows: plugin_id up to Nicotine+ 3.3, plugin_name from 3.4."""
     return getattr(dialog, "plugin_id", None) or getattr(dialog, "plugin_name", None)
+
+
+
+
+# Settings sections and size #
+#
+# Anti-Leecher's settings already have pages with a side menu. Its window opens 40% bigger
+# than it used to (900 x 640), but fits the screen.
+
+SCREEN_SHARE = 0.9          # a settings window takes at most this much of the screen
+
+
+def screen_size():
+    """(width, height) of the first screen, or None."""
+
+    try:
+        from gi.repository import Gdk
+        display = Gdk.Display.get_default()
+
+        if display is None:
+            return None
+
+        if hasattr(display, "get_monitors"):      # GTK 4
+            monitors = display.get_monitors()
+            monitor = monitors.get_item(0) if monitors.get_n_items() else None
+        else:
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+
+        if monitor is None:
+            return None
+
+        area = monitor.get_geometry()
+        return area.width, area.height
+    except Exception:
+        return None
+
+
+def fit_screen(width, height):
+    size = screen_size()
+
+    if size and size[0] > 0 and size[1] > 0:
+        width = min(width, int(size[0] * SCREEN_SHARE))
+        height = min(height, int(size[1] * SCREEN_SHARE))
+
+    return width, height
+
+
+def section_add(box, widget):
+    # GTK 4 / GTK 3
+    (box.append if hasattr(box, "append") else box.add)(widget)
+
+
+def settings_window_buttons(dialog, expanders=()):
+    """A row with Hide all sections / Show all sections and Full size / Normal size."""
+
+    from gi.repository import Gtk
+
+    row = Gtk.Box(spacing=6, halign=Gtk.Align.END, visible=True)
+
+    if expanders:
+        fold = Gtk.Button(visible=True)
+
+        def update_fold(*_args):
+            fold.set_label("Hide all sections" if any(expander.get_expanded() for expander in expanders)
+                           else "Show all sections")
+
+        def on_fold(_button):
+            show = not any(expander.get_expanded() for expander in expanders)
+
+            for expander in expanders:
+                expander.set_expanded(show)
+
+        fold.connect("clicked", on_fold)
+
+        for expander in expanders:
+            expander.connect("notify::expanded", update_fold)
+
+        update_fold()
+        section_add(row, fold)
+
+    window = getattr(dialog, "widget", None)
+
+    if window is not None and hasattr(window, "maximize"):
+        size = Gtk.Button(visible=True)
+
+        def update_size(*_args):
+            size.set_label("⤡ Normal size" if window.is_maximized() else "⤢ Full size")
+
+        def on_size(_button):
+            if window.is_maximized():
+                window.unmaximize()
+            else:
+                window.maximize()
+
+        size.connect("clicked", on_size)
+        # One window shows every plugin's settings: drop the last button's watcher
+        old = getattr(dialog, "plugin_size_watcher", None)
+
+        if old is not None:
+            try:
+                window.disconnect(old)
+            except Exception:
+                pass
+
+        try:
+            dialog.plugin_size_watcher = window.connect(
+                "notify::maximized" if Gtk.get_major_version() >= 4 else "notify::is-maximized", update_size)
+        except Exception:
+            pass
+
+        update_size()
+        section_add(row, size)
+
+    return row
+
+
+def uncap_settings_window(dialog):
+    """Nicotine+ shrinks a settings window to fit the Preferences window behind it. For these
+    plugins (and names in the window class's plugin_uncapped_names) it keeps the size they
+    gave it. Put once on the shared window; other plugins' settings are shrunk as before."""
+
+    original = getattr(dialog, "_resize_dialog", None)
+
+    if original is None or getattr(dialog, "plugin_uncapped", False):
+        return
+
+    def resize_dialog(*args, **kwargs):
+        result = original(*args, **kwargs)
+        name = dialog_plugin(dialog)
+        dialog_class = type(dialog)
+        ours = name in (getattr(dialog_class, "plugin_window_sizes", None) or {}) \
+            or name in (getattr(dialog_class, "plugin_uncapped_names", None) or ())
+        window = getattr(dialog, "widget", None)
+
+        if ours and window is not None and not window.get_visible() and dialog.default_width:
+            window.set_default_size(dialog.default_width, dialog.default_height)
+
+        return result
+
+    try:
+        dialog._resize_dialog = resize_dialog   # pylint: disable=protected-access
+        dialog.plugin_uncapped = True
+    except AttributeError:
+        pass
 
 
 def dialog_options(dialog):
@@ -541,6 +752,110 @@ def add(box, widget):
     (box.append if hasattr(box, "append") else box.add)(widget)
 
 
+LIST_CSS = (b"label.al-banned { color: #e5534b; font-weight: bold; }"
+            b"label.al-timed { color: #d4a72c; }"
+            b"label.al-free { color: #57ab5a; }"
+            b"label.al-grey { color: #768390; }"
+            b"label.al-name-banned { color: #f47067; }"
+            b"label.al-name-timed { color: #daaa3f; }"
+            b"label.al-name-free { color: #8ddb8c; }"
+            b"label.al-name-grey { color: #768390; }"
+            # Why someone was caught: the Statistics page's colours
+            b"label.al-why-leecher { color: #e76624; }"
+            b"label.al-why-private { color: #00a888; }"
+            b"label.al-why-spoofed { color: #d28e05; }"
+            b"label.al-why-suspicious { color: #e24d8b; }"
+            b"label.al-why-bot { color: #0aac23; }"
+            b"label.al-why-slow { color: #b083f0; }"
+            b"label.al-why-trader { color: #6cb6ff; }"
+            b"row:selected label.al-colour { color: inherit; }"
+            b"button.al-menu-item { padding: 4px 10px; }")
+list_css_provider = None
+
+
+def list_style(widget, css_class):
+    """Gives a widget one of the tab's styles (LIST_CSS); only looks, never stops the tab."""
+    global list_css_provider
+
+    try:
+        from gi.repository import Gdk, Gtk
+
+        if list_css_provider is None:
+            list_css_provider = Gtk.CssProvider()
+
+            try:
+                list_css_provider.load_from_data(LIST_CSS)
+            except TypeError:
+                list_css_provider.load_from_data(LIST_CSS, -1)
+
+            if Gtk.get_major_version() >= 4:
+                Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), list_css_provider, 600)
+            else:
+                Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), list_css_provider, 600)
+
+        widget.get_style_context().add_class(css_class)
+    except Exception:
+        pass
+
+
+def restyle(widget, prefix, style):
+    """Swaps a widget's style starting with prefix for prefix + style (none: no colour)."""
+
+    old = getattr(widget, "al_style", None)
+
+    if old == style:
+        return
+
+    if old:
+        widget.get_style_context().remove_class(prefix + old)
+
+    if style:
+        list_style(widget, prefix + style)
+        list_style(widget, "al-colour")
+
+    widget.al_style = style
+
+
+def status_style(text):
+    """The colour of a status: red banned, amber banned for a while, green free, grey paused."""
+
+    raw = text or ""
+    text = raw.lower()
+
+    if "🚫" in raw or text.startswith("blocked by you"):
+        return "banned"
+
+    if "⚠️" in raw:
+        return "grey"
+
+    if text.startswith(("permanently banned", "banned now", "blocked")):
+        return "banned"
+
+    if text.startswith(("unban at", "banned until")):
+        return "timed"
+
+    if text.startswith(("paused", "ban ended")) or "ended" in text:
+        return "grey"
+
+    if text.startswith(("unbanned", "not banned")) or "sharing now" in text:
+        return "free"
+
+    return None
+
+
+def reason_style(text):
+    """Why someone was caught, as the Statistics page colours it."""
+
+    text = (text or "").lower()
+
+    for word, style in (("trader", "trader"), ("spoof", "spoofed"), ("private", "private"), ("suspicious", "suspicious"),
+                        ("bot", "bot"), ("slow", "slow"), ("speed", "slow")):
+        if word in text:
+            return style
+
+    return "leecher" if text else None
+
+
 class UserList:
     """List of users with a search box, Ctrl/Shift selection and Nicotine+'s user menu
     on right-click. Rows are only added and removed when something changes, so the
@@ -586,6 +901,44 @@ class UserList:
             # The list works without it
             plugin.log("Right-click menu isn't available: %s", error)
 
+        try:
+            self.add_shortcuts()
+        except Exception as error:
+            plugin.log("Keyboard shortcuts aren't available: %s", error)
+
+    def add_shortcuts(self):
+        """Ctrl+F: the search box. Ctrl+B: Ban a User…. On the list: Delete unbans or unblocks
+        the selected (asking first); Ctrl+A selects all, as before."""
+
+        from gi.repository import Gtk
+
+        if Gtk.get_major_version() < 4:
+            return
+
+        def shortcut(controller, keys, callback):
+            controller.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(keys),
+                                                 action=Gtk.CallbackAction.new(lambda *_args: callback() or True)))
+
+        page = Gtk.ShortcutController(scope=Gtk.ShortcutScope.MANAGED)
+        shortcut(page, "<Control>f", lambda: self.search_entry.grab_focus())
+        shortcut(page, "<Control>b", lambda: self.on_ban_user(None))
+        self.widget.add_controller(page)
+        rows = Gtk.ShortcutController()
+        shortcut(rows, "Delete", lambda: self.on_delete_key())
+        self.list_box.add_controller(rows)
+
+    def on_delete_key(self):
+        """Delete on the list: nothing here (the ban list unbans, IP blocks unblock)."""
+
+    def ask_then(self, title, message, callback):
+        from pynicotine.gtkgui.widgets.dialogs import OptionDialog
+
+        OptionDialog(
+            **dialog_owner(OptionDialog, self.parent),
+            title=title, message=message, destructive_response_id="ok",
+            callback=lambda *_args: callback() if self.plugin.database is not None else None
+        ).present()
+
     # Search #
 
     def get_search_text(self):
@@ -623,6 +976,18 @@ class UserList:
 
         self.keys = keys
 
+    COLOUR_REASON = True        # the first line under a name says why they were caught
+
+    @staticmethod
+    def colour_status(status, text=None):
+        """Colours a row's status and name by what the status says."""
+
+        style = status_style(text if text is not None else status.get_label())
+        restyle(status, "al-", style)
+
+        if getattr(status, "al_name", None) is not None:
+            restyle(status.al_name, "al-name-", style)
+
     def build_row(self, user, lines, tooltip=None, status_text=None, note=None):
         """Row with the name, dimmed lines below it, and on the right an optional status
         with the user's note under it."""
@@ -631,15 +996,26 @@ class UserList:
 
         box = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10, visible=True)
         details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, visible=True)
-        add(details, Gtk.Label(label=user, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True))
+        name = Gtk.Label(label=user, xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=True)
+        add(details, name)
+        line_labels = []
 
-        for line in lines:
+        for number, line in enumerate(lines):
             if line:
                 label = Gtk.Label(label=line, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, visible=True)
-                label.get_style_context().add_class("dim-label")
+
+                if number == 0 and self.COLOUR_REASON:
+                    restyle(label, "al-why-", reason_style(line))     # why they were caught
+                else:
+                    label.get_style_context().add_class("dim-label")
+
                 add(details, label)
+                line_labels.append(label)
 
         status = Gtk.Label(label=status_text or "", xalign=1, visible=True)
+        status.al_name = name
+        status.al_lines = line_labels
+        self.colour_status(status)
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, visible=True)
         add(right, status)
 
@@ -871,6 +1247,8 @@ class BanListView(UserList):
         # 0: any, otherwise 1st, 2nd… ban (the last choice includes higher ones)
         self.ban_number = self.saved_choice(
             "list_ban_number", [item[0] for item in plugin.BAN_NUMBERS], 0)
+        self.reason = self.saved_choice(
+            "list_reason", [item[0] for item in plugin.REASON_FILTERS], "all")
         self.sort_order = self.saved_choice(
             "list_sort", [item[0] for item in plugin.BAN_SORT_ORDERS], "unban")
         self.requests = None    # (database version, {user: [path, ...]})
@@ -884,9 +1262,18 @@ class BanListView(UserList):
         self.unban_all = Gtk.Button(label="Unban All…", visible=True)
         self.unban_all.connect("clicked", self.on_unban_all)
 
-        for button in (self.unban_selected, self.unban_all):
-            button.get_style_context().add_class("flat")
-            add(buttons, button)
+        self.unban_selected.get_style_context().add_class("flat")
+        add(buttons, self.unban_selected)
+        # Used now and then, some can't be undone: out of the way in one menu
+        self.more_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, visible=True)
+        self.more_popover = Gtk.Popover()
+        (self.more_popover.set_child if hasattr(self.more_popover, "set_child") else self.more_popover.add)(
+            self.more_box)
+        self.more_button = Gtk.MenuButton(label="⋯ More", visible=True, popover=self.more_popover,
+                                          tooltip_text="Unban everyone shown, back up, reset")
+        self.more_button.get_style_context().add_class("flat")
+        add(buttons, self.more_button)
+        self.add_more_button(self.unban_all)
 
         add(buttons, Gtk.Box(hexpand=True, visible=True))
         add(buttons, self.create_ban_button())
@@ -910,6 +1297,7 @@ class BanListView(UserList):
         self.ban_number_combo = self.create_combo(
             combo_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
             str(self.ban_number), self.on_ban_number)
+        self.create_combo(combo_box, "Reason:", plugin.REASON_FILTERS, self.reason, self.on_reason)
         self.sort_combo = self.create_combo(
             combo_box, "Sort by:", plugin.BAN_SORT_ORDERS, self.sort_order, self.on_sort_order)
 
@@ -928,6 +1316,11 @@ class BanListView(UserList):
         self.save_choice("list_ban_number", self.ban_number)
         self.refresh(force=True)
 
+    def on_reason(self, combo):
+        self.reason = combo.get_active_id() or "all"
+        self.save_choice("list_reason", self.reason)
+        self.refresh(force=True)
+
     def on_sort_order(self, combo):
         self.sort_order = combo.get_active_id() or "unban"
         self.save_choice("list_sort", self.sort_order)
@@ -943,6 +1336,9 @@ class BanListView(UserList):
             records = [record for record in records
                        if (max(record["offences"], 1) >= last if self.ban_number == last
                            else max(record["offences"], 1) == self.ban_number)]
+
+        if self.reason != "all":
+            records = [record for record in records if self.plugin.reason_kind(record) == self.reason]
 
         return records
 
@@ -972,6 +1368,36 @@ class BanListView(UserList):
             self.save_choice("list_filter", ban_filter)
             self.refresh(force=True)
 
+    def add_more_button(self, button):
+        """Puts a button in the ⋯ More menu (flat, its words on the left)."""
+
+        if hasattr(button, "set_has_frame"):
+            button.set_has_frame(False)
+
+        label = button.get_child()
+
+        if hasattr(label, "set_xalign"):
+            label.set_xalign(0)
+
+        list_style(button, "al-menu-item")
+        button.connect("clicked", lambda *_args: self.more_popover.popdown())
+        add(self.more_box, button)
+
+    def add_more_item(self, label, callback):
+        from gi.repository import Gtk
+
+        button = Gtk.Button(label=label, visible=True)
+        button.connect("clicked", lambda *_args: callback())
+        self.add_more_button(button)
+        return button
+
+    def on_delete_key(self):
+        users = self.get_selected_users()
+
+        if users:
+            self.ask_then("Unban", "Unban %s?" % (users[0] if len(users) == 1 else "%d users" % len(users)),
+                          lambda: self.on_unban_selected(None))
+
     def on_unban_selected(self, _button):
         plugin = self.plugin
         plugin.unban_users(self.get_selected_users(), plugin.settings["never_ban_removed"])
@@ -987,7 +1413,7 @@ class BanListView(UserList):
             # Only the users that are shown
             users = {key[0] for key in self.keys or ()}
             message = "Unban the %d users that match the search?"
-        elif self.ban_number:
+        elif self.ban_number or self.reason != "all":
             message = "Unban the %d users shown?"
         elif self.ban_filter == "all":
             users.update(plugin.settings["detected_leechers"])
@@ -1058,7 +1484,7 @@ class BanListView(UserList):
                        if self.matches(search, (record["user"], record["reason"], record["note"],
                                                 *requests.get(record["user"], ())))]
 
-        if search or self.ban_number:
+        if search or self.ban_number or self.reason != "all":
             self.unban_all.set_label("Unban All Shown…")
 
         records = self.sort_records(records)
@@ -1079,7 +1505,9 @@ class BanListView(UserList):
             self.update_rows(keys)
 
         for record, key in zip(records, keys):
-            self.rows[key][1].set_label(plugin.format_ban_status(record))
+            status = self.rows[key][1]
+            status.set_label(plugin.format_ban_status(record))
+            self.colour_status(status)
 
     def create_row(self, key):
         plugin = self.plugin
@@ -1123,6 +1551,8 @@ class HistoryView(UserList):
         # 0: any, otherwise caught once, twice… (the last choice includes more)
         self.ban_number = self.saved_choice(
             "history_ban_number", [item[0] for item in plugin.BAN_NUMBERS], 0)
+        self.reason = self.saved_choice(
+            "history_reason", [item[0] for item in plugin.REASON_FILTERS], "all")
         self.sort_order = self.saved_choice(
             "history_sort", [item[0] for item in plugin.HISTORY_SORT_ORDERS], "recent")
         self.search_entry.set_placeholder_text("Search names, reasons or files…")
@@ -1142,6 +1572,7 @@ class HistoryView(UserList):
         self.create_combo(
             combo_box, "Ban:", [(str(number), label) for number, label in plugin.BAN_NUMBERS],
             str(self.ban_number), self.on_ban_number)
+        self.create_combo(combo_box, "Reason:", plugin.REASON_FILTERS, self.reason, self.on_reason)
         self.create_combo(combo_box, "Sort by:", plugin.HISTORY_SORT_ORDERS, self.sort_order, self.on_sort_order)
 
         self.scrolled_window.get_style_context().add_class("border-bottom")
@@ -1169,6 +1600,11 @@ class HistoryView(UserList):
     def on_ban_number(self, combo):
         self.ban_number = int(combo.get_active_id() or 0)
         self.save_choice("history_ban_number", self.ban_number)
+        self.refresh(force=True)
+
+    def on_reason(self, combo):
+        self.reason = combo.get_active_id() or "all"
+        self.save_choice("history_reason", self.reason)
         self.refresh(force=True)
 
     def on_sort_order(self, combo):
@@ -1255,7 +1691,8 @@ class HistoryView(UserList):
 
         search = self.get_search_text()
         show_files = plugin.settings["save_requests"]
-        state = (database.changes, search, show_files, self.status_filter, self.ban_number, self.sort_order)
+        state = (database.changes, search, show_files, self.status_filter, self.ban_number, self.reason,
+                 self.sort_order)
 
         if state == self.loaded:
             return
@@ -1278,9 +1715,14 @@ class HistoryView(UserList):
             if since:
                 sharing[key] = since
 
+        downloads = {(record["user"], record["category"]) for record in records
+                     if (record["reason"] or "").startswith(plugin.DOWNLOADS_REASONS)}
+
         for status_filter, label in plugin.HISTORY_FILTERS:
             if status_filter == "sharing":
                 count = len(sharing)
+            elif status_filter == "downloads":
+                count = len(downloads)
             else:
                 count = sum(1 for status in statuses.values() if status_filter in ("all", status))
 
@@ -1288,11 +1730,16 @@ class HistoryView(UserList):
 
         if self.status_filter == "sharing":
             records = [record for record in records if (record["user"], record["category"]) in sharing]
+        elif self.status_filter == "downloads":
+            records = [record for record in records if (record["user"], record["category"]) in downloads]
         elif self.status_filter != "all":
             records = [record for record in records
                        if statuses[record["user"], record["category"]] == self.status_filter]
 
         records = [record for record in records if self.matches_ban_number(record)]
+
+        if self.reason != "all":
+            records = [record for record in records if plugin.reason_kind(record) == self.reason]
 
         if search:
             records = [record for record in records
@@ -1361,7 +1808,219 @@ class HistoryView(UserList):
         if paths:
             tooltip += "\n\nFiles wanted, most recent first:\n" + "\n".join(paths)
 
-        return self.build_row(user, lines, tooltip.strip() or None, note=note)
+        row, right = self.build_row(user, lines, tooltip.strip() or None, note=note)
+        # The status is the second line here: it colours the name, and itself
+        style = status_style(status)
+        restyle(right.al_name, "al-name-", style)
+
+        for label in right.al_lines:
+            if label.get_label() == status:
+                label.get_style_context().remove_class("dim-label")
+                restyle(label, "al-", style)
+
+        return row, right
+
+
+class IpBlocksView(UserList):
+    """Nicotine+'s IP block list, with Anti-Leecher's ban for each (why, until when), and the
+    ones whose ban has ended but stay blocked."""
+
+    FILTERS = (("all", "All"), ("active", "Banned by Anti-Leecher"), ("ended", "Ban ended (⚠️)"),
+               ("yours", "Blocked by you"))
+
+    def __init__(self, plugin, parent, application):
+        from gi.repository import Gtk
+
+        super().__init__(plugin, parent, application)
+        self.kind = self.saved_choice("ip_filter", [item[0] for item in self.FILTERS], "all")
+        self.search_entry.set_placeholder_text("Search IPs or names…")
+        self.scrolled_window.get_style_context().add_class("border-bottom")
+
+        buttons = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6, visible=True)
+        self.unblock_selected = Gtk.Button(label="Unblock Selected IPs", sensitive=False, visible=True,
+                                           tooltip_text="Lift the IP block (the user's ban, if any, stays)")
+        self.unblock_selected.connect("clicked", self.on_unblock_selected)
+        self.unblock_selected.get_style_context().add_class("flat")
+        add(buttons, self.unblock_selected)
+        self.list_box.connect(
+            "selected-rows-changed",
+            lambda box: self.unblock_selected.set_sensitive(bool(box.get_selected_rows())))
+
+        combo_box = Gtk.Box(spacing=12, visible=True)
+        self.create_combo(combo_box, "Show:", self.FILTERS, self.kind, self.on_kind)
+
+        frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=True)
+        add(frame_box, self.scrolled_window)
+        add(frame_box, buttons)
+
+        for widget in (self.heading, self.summary, self.search_entry, combo_box,
+                       Gtk.Frame(child=frame_box, visible=True)):
+            add(self.widget, widget)
+
+        self.refresh(force=True)
+
+    def on_kind(self, combo):
+        self.kind = combo.get_active_id() or "all"
+        self.save_choice("ip_filter", self.kind)
+        self.refresh(force=True)
+
+    def refresh(self, force=False):
+        plugin = self.plugin
+
+        if plugin.database is None or (not force and not self.list_box.get_mapped()):
+            return
+
+        every = plugin.ip_block_rows()
+        rows = plugin.ip_block_rows(self.get_search_text())
+
+        if self.kind != "all":
+            rows = [row for row in rows if row["kind"] == self.kind]
+
+        self.heading.set_markup("<big><b>%d</b></big> IPs blocked    <big><b>%d</b></big> ban ended, still "
+                                "blocked" % (len(every), sum(1 for row in every if row["kind"] == "ended")))
+        self.summary.set_label(plugin.ip_blocks_summary(every) + " IPs change hands: an old block can stop "
+                               "someone else. Also in Preferences → Ban List.")
+        keys = [(row["user"] or row["ip"], row["ip"], row["status"]) for row in rows]
+
+        if keys != self.keys:
+            self.update_rows(keys)
+
+    COLOUR_REASON = False       # the line under a name is the IP
+
+    def create_row(self, key):
+        user, ip, status = key
+        return self.build_row(user, (ip,), status_text=status)
+
+    def on_delete_key(self):
+        count = len(self.list_box.get_selected_rows())
+
+        if count:
+            self.ask_then("Unblock", "Unblock %d IP address%s?" % (count, "" if count == 1 else "es"),
+                          self.on_unblock_selected)
+
+    def on_unblock_selected(self, *_args):
+        ips = [self.keys[row.get_index()][1] for row in self.list_box.get_selected_rows()]
+
+        for ip in ips:
+            # Nicotine+'s own way (as Preferences → Ban List): saved, and its lists updated
+            self.plugin.core.network_filter.unban_user_ip(ip_address=ip)
+
+        self.plugin.log("Unblocked %d IP address%s: %s", (len(ips), "" if len(ips) == 1 else "es", ", ".join(ips)))
+        self.refresh(force=True)
+
+
+class TradersView:
+    """The Trader List: people who trade files but don't share them, each added by hand with a
+    note, banned with the reason Trader while they're here. Exported on its own."""
+
+    def __init__(self, plugin, parent):
+        from gi.repository import Gtk, Pango
+
+        self.plugin = plugin
+        self.parent = parent
+        self.shown = None
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=True)
+        self.heading = Gtk.Label(xalign=0, wrap=True, visible=True)
+        summary = Gtk.Label(label="People who trade files but don't share them. Everyone here is banned with "
+                                  "the reason Trader; Remove unbans them.", xalign=0, wrap=True, visible=True)
+        summary.get_style_context().add_class("dim-label")
+
+        adding = Gtk.Box(spacing=6, visible=True)
+        self.user_entry = Gtk.Entry(placeholder_text="Username", width_chars=20, visible=True)
+        self.note_entry = Gtk.Entry(placeholder_text="Note, e.g. offered trades in chat, shares nothing",
+                                    hexpand=True, visible=True)
+        add_button = Gtk.Button(label="➕ Add Trader", visible=True)
+        add_button.get_style_context().add_class("suggested-action")
+
+        for widget in (self.user_entry, self.note_entry):
+            widget.connect("activate", self.on_add)
+
+        add_button.connect("clicked", self.on_add)
+        export_button = Gtk.Button(label="Export Traders…", visible=True,
+                                   tooltip_text="Only the traders, with their notes, to a CSV file")
+        export_button.connect("clicked", lambda *_args: plugin.on_export_bans(parent, "traders"))
+
+        for widget in (self.user_entry, self.note_entry, add_button, export_button):
+            add(adding, widget)
+
+        self.list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=True)
+        scrolled = Gtk.ScrolledWindow(child=self.list_box, hexpand=True, vexpand=True, min_content_height=125,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER, visible=True)
+        self.pango = Pango
+
+        for widget in (self.heading, summary, adding, scrolled):
+            add(self.widget, widget)
+
+    NOTE_SAVE_DELAY = 800       # milliseconds after the last key: a note is saved once you pause
+
+    def note_typed(self, user, entry):
+        from gi.repository import GLib
+
+        timers = self.__dict__.setdefault("note_timers", {})
+
+        if user in timers:
+            GLib.source_remove(timers.pop(user))
+
+        def save():
+            timers.pop(user, None)
+            self.plugin.set_trader_note(user, entry.get_text())
+            return False
+
+        timers[user] = GLib.timeout_add(self.NOTE_SAVE_DELAY, save)
+
+    def on_add(self, *_args):
+        user = self.user_entry.get_text().strip()
+
+        if not user:
+            self.user_entry.grab_focus()
+            return
+
+        self.plugin.add_trader(user, self.note_entry.get_text().strip())
+        self.user_entry.set_text("")
+        self.note_entry.set_text("")
+        self.refresh(force=True)
+        self.user_entry.grab_focus()
+
+    def refresh(self, force=False):
+        from gi.repository import Gtk
+
+        plugin = self.plugin
+
+        if plugin.database is None or (not force and not self.widget.get_mapped()):
+            return
+
+        traders = plugin.trader_rows()
+        self.heading.set_markup("<big><b>%d</b></big> trader%s" % (len(traders), "" if len(traders) == 1 else "s"))
+
+        # Only who's on the list redraws it: a note being typed in stays put (its box is the one
+        # you're typing in)
+        users = [trader["user"] for trader in traders]
+
+        if users == self.shown:
+            return
+
+        self.shown = users
+
+        for row in list(self.list_box):
+            if isinstance(row, Gtk.ListBoxRow):
+                self.list_box.remove(row)
+
+        for trader in traders:
+            line = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=10, margin_end=10, visible=True)
+            name = Gtk.Label(label=trader["user"], xalign=0, width_chars=20, visible=True)
+            restyle(name, "al-why-", "trader")
+            note = Gtk.Entry(text=trader["note"], placeholder_text="Note", hexpand=True, visible=True)
+            note.connect("changed", lambda entry, user=trader["user"]: self.note_typed(user, entry))
+            remove = Gtk.Button(label="Remove", visible=True, tooltip_text="Take them off the list and unban them")
+            remove.get_style_context().add_class("flat")
+            remove.connect("clicked", lambda _button, user=trader["user"]: (plugin.remove_trader(user),
+                                                                             self.refresh(force=True)))
+
+            for widget in (name, note, remove):
+                add(line, widget)
+
+            row = Gtk.ListBoxRow(child=line, visible=True)
+            add(self.list_box, row)
 
 
 class StatsView:
@@ -1679,8 +2338,28 @@ class StatsView:
             share_label.set_label(self.format_percent(users, total))
 
         self.patterns.set_markup(self.share_counts_markup(since))
+        self.line_up_patterns()
 
         self.bar.queue_draw()
+
+    def line_up_patterns(self):
+        """Tab stops for the share counts' columns, wide enough for their longest words."""
+
+        if getattr(self, "pattern_tabs", False):
+            return
+
+        try:
+            from gi.repository import Pango
+
+            layout = self.patterns.create_pango_layout("00000 folders")
+            width = layout.get_pixel_size()[0] + 24
+            tabs = Pango.TabArray.new(2, True)
+            tabs.set_tab(0, Pango.TabAlign.LEFT, width)
+            tabs.set_tab(1, Pango.TabAlign.LEFT, width * 2)
+            self.patterns.set_tabs(tabs)
+            self.pattern_tabs = True
+        except Exception:
+            pass        # GTK too old for tab stops: a tab still parts them
 
     def share_counts_markup(self, since):
         """The most common share counts for each result but sharers, most common first,
@@ -1690,6 +2369,11 @@ class StatsView:
 
         groups = []
         labels = {outcome: label for outcome, label, _light, _dark in self.OUTCOMES}
+        try:
+            dark_theme = self.is_dark()
+        except Exception:
+            dark_theme = False      # not on screen yet
+        colours = {outcome: dark if dark_theme else light for outcome, _label, light, dark in self.OUTCOMES}
         times = getattr(self, "times", 1)
         filtered = times > 1
         limit = self.FILTERED_PATTERN_ROWS if filtered else self.PATTERN_ROWS
@@ -1700,8 +2384,9 @@ class StatsView:
             if not rows:
                 continue
 
-            lines = ["%d files / %d folders: %d user%s" % (row["files"], row["folders"], row["users"],
-                                                           "" if row["users"] == 1 else "s") for row in rows]
+            # Lined up in columns (the label's tab stops): files, folders, users
+            lines = ["%d files\t%d folders\t%d user%s" % (row["files"], row["folders"], row["users"],
+                                                          "" if row["users"] == 1 else "s") for row in rows]
 
             if filtered:
                 more = self.plugin.database.count_share_patterns(since, (outcome,), times) - len(rows)
@@ -1709,7 +2394,8 @@ class StatsView:
                 if more > 0:
                     lines.append("<i>…and %d more</i>" % more)
 
-            groups.append("<b>%s</b>\n%s" % (escape(labels[outcome]), "\n".join(lines)))
+            groups.append('<span foreground="%s"><b>%s</b></span>\n%s' % (
+                colours[outcome], escape(labels[outcome]), "\n".join(lines)))
 
         if groups:
             return "\n\n".join(groups)
@@ -1831,6 +2517,7 @@ class SettingsForm:
         self.view = None        # detected users
         self.history = None
         self.stats = None
+        self.ip_blocks = None
         self.settings_check = None
         self.set_baseline()
 
@@ -1911,9 +2598,41 @@ class SettingsForm:
         if self.settings_check is not None and (force or (self.layout is not None and self.layout.get_mapped())):
             self.plugin.update_settings_check(self)
 
-        for view in (self.view, self.history, self.stats):
+        for view in (self.view, self.history, self.stats, getattr(self, "ip_blocks", None),
+                     getattr(self, "traders", None)):
             if view is not None:
                 view.refresh(force)
+
+        self.count_pages()
+
+    def count_pages(self):
+        """How many each list holds, on its sidebar entry: "Detected users (42)"."""
+
+        plugin = self.plugin
+        stack = getattr(self, "stack", None)
+
+        if stack is None or plugin.database is None or not hasattr(stack, "get_page"):
+            return
+
+        try:
+            ip_rows = plugin.ip_block_rows()
+            state = (plugin.database.changes, len(ip_rows), len(plugin.get_trader_names()))
+
+            if state == getattr(self, "counted", None):
+                return
+
+            self.counted = state
+            counts = {plugin.LIST_PAGE: len(plugin.database.get_active()),
+                      plugin.HISTORY_PAGE: len(plugin.database.get_history()),
+                      plugin.IP_PAGE: len(ip_rows), plugin.TRADERS_PAGE: len(plugin.get_trader_names())}
+
+            for title, count in counts.items():
+                page = stack.get_child_by_name(title)
+
+                if page is not None:
+                    stack.get_page(page).set_title("%s (%d)" % (title, count) if count else title)
+        except Exception as error:
+            plugin.log("Couldn't count the lists: %s", error)
 
 
 class MainTab:
@@ -1939,15 +2658,12 @@ class MainTab:
         self.page.id = self.PAGE_ID
         self.container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
 
-        # Nicotine+ moves the title to the header bar, if that is enabled
+        # Nicotine+ moves the toolbar to the header bar, if that is enabled (no title: the tab says it)
         self.toolbar = Gtk.Box(visible=False)
-        toolbar_content = Gtk.Box(hexpand=True, spacing=6, margin_top=6, margin_bottom=6, margin_start=6,
-                                  margin_end=6, visible=True)
+        # Empty (no title): no margins, so it takes no room and the tab starts at the top
+        toolbar_content = Gtk.Box(hexpand=True, spacing=6, visible=True)
         self.toolbar_start_content = Gtk.Box(hexpand=True, visible=True)
         self.toolbar_end_content = Gtk.Box(valign=Gtk.Align.CENTER, visible=True)
-
-        title = Gtk.Label(label=self.TITLE, margin_start=6, visible=True)
-        title.get_style_context().add_class("title")
 
         # Filled when the tab is opened for the first time, to not slow down startup
         self.content = Gtk.Box(vexpand=True, margin_top=12, margin_bottom=12, margin_start=12, margin_end=12,
@@ -1964,7 +2680,6 @@ class MainTab:
         self.apply_button.get_style_context().add_class("suggested-action")
 
         for box, widget in (
-            (self.toolbar_start_content, title),
             (toolbar_content, self.toolbar_start_content), (toolbar_content, self.toolbar_end_content),
             (self.action_bar, self.status_label), (self.action_bar, undo_button),
             (self.action_bar, self.apply_button),
@@ -2158,8 +2873,8 @@ class Plugin(BasePlugin):
     PENDING_STATUSES = ("queued", "getting status", "transferring")
 
     # Size of the settings dialog. Nicotine+ shrinks it if the preferences window is smaller.
-    SETTINGS_WIDTH = 900
-    SETTINGS_HEIGHT = 640
+    SETTINGS_WIDTH = 4000       # as big as the screen allows (90% of it), like a tab: it has the most to show
+    SETTINGS_HEIGHT = 3000
     MAX_LISTED_BANS = 300        # rows on the detected users page
     CLEANUP_INTERVAL = 86400.0   # seconds between database cleanups
 
@@ -2172,6 +2887,20 @@ class Plugin(BasePlugin):
 
     # Ban number filter on the detected users page. The last one includes higher numbers.
     BAN_NUMBERS = ((0, "Any"), (1, "1st"), (2, "2nd"), (3, "3rd"), (4, "4th or more"))
+
+    # The Reason filter on Detected users and History: id, label (see reason_kind)
+    REASON_FILTERS = (
+        ("all", "Any"),
+        ("leecher", "Leecher"),
+        ("private", "Mostly private"),
+        ("spoofed", "Spoofed"),
+        ("suspicious", "Suspicious shares"),
+        ("folders", "Folder structure"),
+        ("no_list", "No share list"),
+        ("bot", "Bot"),
+        ("hand", "By hand"),
+        ("slow", "Slow user"),
+    )
 
     # Sort orders on the detected users page
     BAN_SORT_ORDERS = (
@@ -2190,7 +2919,12 @@ class Plugin(BasePlugin):
         ("permanent", "Permanent"),
         ("unbanned", "Unbanned"),
         ("sharing", "Now sharing"),
+        ("downloads", "Folder structure"),
     )
+    # Saved reason of bans by the folder structure check (the History filter above); the
+    # second one is how the first version of the check saved it
+    DOWNLOADS_REASON = "Folder structure: "
+    DOWNLOADS_REASONS = (DOWNLOADS_REASON, "Downloads folder only: ")
 
     # Sort orders on the history page
     HISTORY_SORT_ORDERS = (
@@ -2214,11 +2948,12 @@ class Plugin(BasePlugin):
         ("Basics", ("num_files", "num_folders", "ban_leechers", "ignore_leechers", "ban_block_ip",
                     "auto_unban", "check_all_users", "recheck_hours",
                     "enable_sus_detector", "sus_pattern_1000_50", "send_message_to_leechers", "message")),
-        ("Lists", ("never_ban", "permanent_bans", "free_folders")),
+        ("Lists", ("never_ban", "permanent_bans", "free_folders", "bans_import_mode")),
         ("Ban timer", ("leech_unban", "leech_unban_time", "leech_unban_unit", "leech_escalate",
                        "leech_repeat_lengths", "forget_days")),
         ("Share checks", ("spoof_percent", "size_check", "size_min_gb", "size_check_timeout",
-                          "ban_no_share_list", "size_check_upto_files", "size_check_upto_folders")),
+                          "ban_no_share_list", "size_check_upto_files", "size_check_upto_folders",
+                          "ban_downloads_only", "downloads_only_percent", "downloads_folder_names")),
         ("Suspicious shares", ("sus_double_check", "sus_divisible_by_25",
                                "sus_more_folders_than_files", "ban_circumvention", "circumvention_window",
                                "sus_custom_patterns")),
@@ -2236,7 +2971,7 @@ class Plugin(BasePlugin):
     # Headings shown above these options, to split up long pages
     # Options kept in the settings but not shown: the plugin keeps the list of detected
     # leechers up to date by itself, and the detected users page manages it
-    HIDDEN_OPTIONS = ("detected_leechers",)
+    HIDDEN_OPTIONS = ("detected_leechers", "traders")      # traders: on the Traders page
 
     # Checking every new user and the size band both deal with users who meet the
     # minimums, so only one of them can be used
@@ -2286,6 +3021,15 @@ class Plugin(BasePlugin):
                       " download attempts are turned away before Anti-Leecher sees them, so most "
                       "leechers are checked again when their ban ends and they try to download. "
                       "Permanent bans are never lifted this way.",
+        "downloads_folder_names": "A plain name matches a whole folder name anywhere in the path, e.g. "
+                                  "complete matches Soulseek Downloads/complete/Artist/Album. Start an "
+                                  "entry with re: for a regular expression, searched in the whole path "
+                                  "with / between folders, e.g. re:^soulseek downloads/(in)?complete/ or "
+                                  "re:download. Neither is case-sensitive. Only checked when their share "
+                                  "list is downloaded, so turn on checking every new user (Basics) to "
+                                  "check everyone. Some honest users keep their whole library in a folder "
+                                  "like these: check History (Folder structure) now and then, and put "
+                                  "anyone banned by mistake on the Never ban list.",
         "spoof_percent": "Their claimed numbers come from the Soulseek server. Example: with 50, "
                          "someone who claims 2000 files but whose share list has only 900 is "
                          "banned. Only checked when their share list is downloaded.",
@@ -2315,6 +3059,7 @@ class Plugin(BasePlugin):
         "enable_sus_detector": "Suspicious shares",
         "send_message_to_leechers": "Message",
         "never_ban": "Never ban",
+        "traders": "Traders",
         "permanent_bans": "Permanent bans",
         "free_folders": "Free folders",
         "speed_require_threshold": "Threshold",
@@ -2322,6 +3067,7 @@ class Plugin(BasePlugin):
         "spoof_percent": "Spoofing",
         "size_check": "Share size",
         "size_check_upto_files": "Users who meet the minimums",
+        "ban_downloads_only": "Folder structure",
     }
 
     ADVANCED_PAGES = ("Share checks", "Suspicious shares", "Bots", "Slow users", "Other")
@@ -2332,9 +3078,12 @@ class Plugin(BasePlugin):
     LIST_PAGE = "Detected users"
     HISTORY_PAGE = "History"
     STATS_PAGE = "Statistics"
-    LIST_PAGES = (LIST_PAGE, HISTORY_PAGE, STATS_PAGE)
+    IP_PAGE = "IP Blocks"
+    TRADERS_PAGE = "Traders"
+    LIST_PAGES = (LIST_PAGE, HISTORY_PAGE, STATS_PAGE, IP_PAGE, TRADERS_PAGE)
     # Settings pages without the last two (detected users and history), which come first in the tab
-    TAB_PAGES = ((LIST_PAGE, ()), (HISTORY_PAGE, ()), (STATS_PAGE, ()), *SETTINGS_PAGES[:-3])
+    TAB_PAGES = ((LIST_PAGE, ()), (TRADERS_PAGE, ()), (HISTORY_PAGE, ()), (STATS_PAGE, ()), (IP_PAGE, ()),
+                 *SETTINGS_PAGES[:-3])
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2343,6 +3092,8 @@ class Plugin(BasePlugin):
             "message": "Sorry, you need to share at least %files% files in %folders% folders to download from me. "
                        "Please share more and try again later.",
             "open_private_chat": False,
+            "traders": [],
+            "bans_import_mode": "Add to my bans",
             "num_files": 1000,
             "num_folders": 50,
             "send_message_to_leechers": False,
@@ -2377,9 +3128,11 @@ class Plugin(BasePlugin):
             "stats_min_times": 2,
             "list_filter": "all",
             "list_ban_number": 0,
+            "list_reason": "all",
             "list_sort": "unban",
             "history_filter": "all",
             "history_ban_number": 0,
+            "history_reason": "all",
             "history_sort": "recent",
             "leech_escalate": True,
             "leech_repeat_lengths": "7d, 30d, 90d",
@@ -2396,6 +3149,10 @@ class Plugin(BasePlugin):
             "size_check_timeout": 60,
             "size_check_upto_files": 0,
             "size_check_upto_folders": 0,
+            "ban_downloads_only": False,
+            "downloads_only_percent": 90,
+            "downloads_folder_names": ["Downloads", "Download", "Soulseek Downloads", "Nicotine Downloads",
+                                       "complete", "completed", "incomplete", "Received Files"],
 
             # Minimum speed check
             "speed_ban": False,
@@ -2423,9 +3180,9 @@ class Plugin(BasePlugin):
             "al": {
                 "aliases": ["antileecher"],
                 "callback": self.al_command,
-                "description": "Anti-Leecher: show status, why a user was caught, ban as a leecher, ban "
-                               "permanently, unban or never ban them",
-                "parameters": ["<status|why|recheck|leech|ban|unban|never>", "[user]"]
+                "description": "Anti-Leecher: show status, the IP blocks, why a user was caught, ban as a "
+                               "leecher, ban permanently, unban or never ban them",
+                "parameters": ["<status|ips|why|recheck|leech|ban|unban|never>", "[user]"]
             }
         }
 
@@ -2435,6 +3192,17 @@ class Plugin(BasePlugin):
                                "with your minimums. Each line is sent as a separate message, and "
                                "too many lines may get you temporarily banned for spam.",
                 "type": "textview"
+            },
+            "traders": {
+                "description": "Trader List: people who trade files but don't share them. They're banned "
+                               "with the reason \"Trader\" for as long as they're on the list (take "
+                               "someone off to unban them).",
+                "type": "list string"
+            },
+            "bans_import_mode": {
+                "description": "Importing bans from a file:",
+                "type": "dropdown",
+                "options": ("Add to my bans", "Replace")
             },
             "open_private_chat": {
                 "description": "Open a chat tab when a message is sent to a leecher or slow user",
@@ -2502,6 +3270,21 @@ class Plugin(BasePlugin):
                 "type": "int",
                 "minimum": 0,
                 "maximum": 100
+            },
+            "ban_downloads_only": {
+                "description": "Ban users whose public files are mostly in these folders, e.g. only "
+                               "their downloads folder (counted as leechers, with the usual timed bans)",
+                "type": "bool"
+            },
+            "downloads_only_percent": {
+                "description": "Ban them if at least this % of their public files are in these folders:",
+                "type": "int",
+                "minimum": 50,
+                "maximum": 100
+            },
+            "downloads_folder_names": {
+                "description": "Folder names, or re: and a regular expression",
+                "type": "list string"
             },
             "sus_double_check": {
                 "description": "Double check suspicious users before banning them",
@@ -2701,6 +3484,7 @@ class Plugin(BasePlugin):
         # users removed by hand in the plugin settings
         self.known_leechers = set()
         self.known_permanent = set()    # same for the permanent bans list
+        self.known_traders = set()      # same for the Trader List
         self.timer_id = None
 
         # Minimum speed check state
@@ -2759,6 +3543,7 @@ class Plugin(BasePlugin):
 
         self.known_leechers = set(self.settings["detected_leechers"])
         self.known_permanent = self.get_permanent_names()
+        self.known_traders = set()      # the Trader List as last applied: who was taken off it
         self.last_tick = time.monotonic()
         self.timer_id = events.schedule(delay=self.CHECK_INTERVAL, callback=self.tick, repeat=True)
         self.update_main_tab()
@@ -3098,6 +3883,75 @@ class Plugin(BasePlugin):
         self.process_permanent_bans()
         self.refresh_views(force=True)
 
+    TRADER_REASON = "Trader: trades files, doesn't share"
+
+    def get_trader_names(self):
+        return {entry.strip() for entry in self.settings["traders"] if entry.strip()}
+
+    def trader_rows(self):
+        rows = []
+
+        for user in sorted(self.get_trader_names(), key=str.lower):
+            record = self.database.get(user, "leecher")
+            rows.append({"user": user, "note": (record["note"] if record is not None else "") or ""})
+
+        return rows
+
+    def add_trader(self, user, note=""):
+        """Puts someone on the Trader List by hand, with a note, and bans them now."""
+
+        user = user.strip()
+
+        if not user or self.database is None:
+            return
+
+        self.settings["never_ban"][:] = [entry for entry in self.settings["never_ban"] if entry.strip() != user]
+
+        if user not in self.get_trader_names():
+            self.settings["traders"].append(user)
+
+        self.process_traders()
+
+        if note:
+            self.database.set_note(user, "leecher", note)
+
+        self.refresh_views(force=True)
+
+    def set_trader_note(self, user, note):
+        if self.database is not None and self.database.get(user, "leecher") is not None:
+            self.database.set_note(user, "leecher", note.strip())
+
+    def remove_trader(self, user):
+        self.settings["traders"][:] = [entry for entry in self.settings["traders"] if entry.strip() != user]
+        self.process_traders()
+        self.refresh_views(force=True)
+
+    def process_traders(self):
+        """Ban everyone on the Trader List who isn't banned yet, with the reason Trader, for as
+        long as they're on it. Users taken off the list are unbanned."""
+
+        current = self.get_trader_names()
+        removed = self.known_traders - current
+        self.known_traders = current
+        gone = [user for user in removed
+                if (lambda record: record is not None and record["active"] and
+                    record["reason"] == self.TRADER_REASON)(self.database.get(user, "leecher"))]
+
+        if gone:
+            self.log("Removed from the Trader List: %s.", ", ".join(sorted(gone)))
+            self.unban_users(gone)
+
+        for user in sorted(current):
+            if self.is_never_ban(user):
+                continue
+
+            record = self.database.get(user, "leecher")
+
+            if record is not None and record["active"] and record["expires_at"] is None:
+                continue        # banned for good already (a trader, or permanently)
+
+            self.apply_permanent_ban(user, record, self.TRADER_REASON)
+
     def process_permanent_bans(self):
         """Ban users on the permanent ban list who aren't banned permanently yet, including
         users added in the settings and users whose ban had a timer. Users removed from the
@@ -3133,7 +3987,7 @@ class Plugin(BasePlugin):
 
             self.apply_permanent_ban(user, record)
 
-    def apply_permanent_ban(self, user, record):
+    def apply_permanent_ban(self, user, record, reason=None):
         network_filter = self.core.network_filter
         network_filter.ban_user(user)
         actions = ["banned"]
@@ -3158,7 +4012,7 @@ class Plugin(BasePlugin):
         offences = record["offences"] if record is not None else 0
 
         # Turning a timed ban into a permanent one isn't a new offence
-        reason = self.PERMANENT_REASON
+        reason = reason or self.PERMANENT_REASON
         self.database.save(user, "leecher", reason, offences if was_active else offences + 1, None)
         self.database.add_event(user, "leecher", "caught", reason)
 
@@ -3266,13 +4120,28 @@ class Plugin(BasePlugin):
             self.original_add_options = None
             self.original_on_ok = None
 
+        if self.resized_dialog is not None:
+            names = type(self.resized_dialog[0]).__dict__.get("plugin_uncapped_names")
+
+            if names is not None:
+                names.discard(self.internal_name)
+
         self.restore_dialog_size()
         self.dialog_form = None
 
     def enlarge_dialog(self, dialog):
         self.resized_dialog = (dialog, dialog.default_width, dialog.default_height)
-        dialog.default_width = self.SETTINGS_WIDTH
-        dialog.default_height = self.SETTINGS_HEIGHT
+        dialog.default_width, dialog.default_height = fit_screen(self.SETTINGS_WIDTH, self.SETTINGS_HEIGHT)
+
+        # Bigger than the Preferences window behind it, if that's smaller
+        names = type(dialog).__dict__.get("plugin_uncapped_names")
+
+        if names is None:
+            names = set()
+            type(dialog).plugin_uncapped_names = names
+
+        names.add(self.internal_name)
+        uncap_settings_window(dialog)
 
     def restore_dialog_size(self):
         if self.resized_dialog is not None:
@@ -3383,6 +4252,7 @@ class Plugin(BasePlugin):
         ("bot_username_prefixes", "bot names"),
         ("bot_username_patterns", "bot name patterns"),
         ("sus_custom_patterns", "suspicious share patterns"),
+        ("downloads_folder_names", "folder structures"),
     )
     EXPORT_FORMAT = "anti-leecher-lists"     # older files: only the lists above
     CONFIG_FORMAT = "anti-leecher-config"    # every setting
@@ -3392,7 +4262,7 @@ class Plugin(BasePlugin):
     NOT_EXPORTED = ("detected_leechers",)
     # Settings without an option on any page, also exported
     HIDDEN_EXPORTED = ("show_advanced", "stats_range", "stats_min_times", "list_filter", "list_ban_number", "list_sort",
-                       "history_filter", "history_ban_number", "history_sort")
+                       "history_filter", "history_ban_number", "history_sort", "list_reason", "history_reason")
 
     def build_backup_row(self, form, parent, page):
         from gi.repository import Gtk
@@ -3617,6 +4487,9 @@ class Plugin(BasePlugin):
                 "Bots: the pattern \"%s\" isn't a valid regular expression and is skipped."
                 % "\", \"".join(invalid))
 
+        for entry, why in folder_rules(values.get("downloads_folder_names") or [])[1]:
+            problems.append("Share checks: the folder structure \"%s\" %s and is skipped." % (entry, why))
+
         return problems
 
     @staticmethod
@@ -3697,6 +4570,211 @@ class Plugin(BasePlugin):
     def show_message(self, parent, title, message):
         from pynicotine.gtkgui.widgets.dialogs import MessageDialog
         MessageDialog(**dialog_owner(MessageDialog, parent), title=title, message=message).present()
+
+    BANS_COLUMNS = ("user", "kind", "reason", "ban number", "ends", "permanent", "note")
+
+    def bans_rows(self, notes=True, only=None):
+        """Everyone banned now, as rows of BANS_COLUMNS. only: "permanent" (no end date, not
+        traders) or "traders"."""
+
+        rows = []
+
+        for record in self.database.get_active():
+            trader = record["reason"] == self.TRADER_REASON
+
+            if only == "traders" and not trader or \
+                    only == "permanent" and (trader or record["expires_at"] is not None):
+                continue
+
+            expires_at = record["expires_at"]
+            rows.append({"user": record["user"], "kind": record["category"], "reason": record["reason"],
+                         "ban number": record["offences"],
+                         "ends": "" if expires_at is None else time.strftime("%Y-%m-%d %H:%M",
+                                                                             time.localtime(expires_at)),
+                         "permanent": "yes" if self.is_permanently_banned(record["user"]) else "",
+                         "note": (record["note"] or "") if notes else ""})
+
+        return rows
+
+    def bans_csv(self, rows):
+        import io
+
+        text = io.StringIO()
+        writer = csv.DictWriter(text, fieldnames=self.BANS_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+        return text.getvalue()
+
+    def export_bans(self, path, only=None):
+        """Saves everyone banned now to a CSV file (user, kind, reason, ban number, ends,
+        permanent, note), for a spreadsheet, a backup or to trade. Returns how many."""
+
+        rows = self.bans_rows(only=only)
+        temp_path = path + ".tmp"
+
+        with open(temp_path, "w", encoding="utf-8", newline="") as file_handle:
+            file_handle.write(self.bans_csv(rows))
+
+        os.replace(temp_path, path)
+        return len(rows)
+
+    @staticmethod
+    def read_bans_csv(text):
+        import io
+
+        reader = csv.DictReader(io.StringIO(text))
+
+        if not reader.fieldnames or "user" not in [name.strip().lower() for name in reader.fieldnames]:
+            raise ValueError("this isn't an Anti-Leecher bans file (Export Bans… makes one): it needs a "
+                             "\"user\" column")
+
+        # A note line (# …) with commas spills into extra columns (key None): only the named
+        # columns count
+        return [{key.strip().lower(): (value if isinstance(value, str) else "").strip()
+                 for key, value in row.items() if key is not None}
+                for row in reader]
+
+    def import_bans(self, path):
+        """Bans everyone in a CSV file from Export Bans… (or one you made: only "user" is needed)."""
+
+        if os.path.getsize(path) > self.MAX_IMPORT_SIZE:
+            raise ValueError("the file is too large")
+
+        with open(path, encoding="utf-8-sig") as file_handle:
+            rows = self.read_bans_csv(file_handle.read())
+
+        return self.take_in_bans(rows, os.path.basename(path))
+
+    def take_in_bans(self, rows, source):
+        """Bans the users in rows who aren't banned now. "Add to my bans" keeps everyone else;
+        "Replace" unbans everyone not in the file. The Never ban list always wins. A "Trader"
+        reason puts them on the Trader List. Returns (banned, skipped)."""
+
+        never = {entry.strip() for entry in self.settings["never_ban"]}
+        now = time.time()
+        banned = skipped = 0
+        permanent = []
+        listed = set()
+
+        for row in rows:
+            user = str(row.get("user") or "").strip()
+            category = "slow" if row.get("kind") == "slow" else "leecher"
+
+            if not user or user.startswith("#"):
+                continue        # a note line (# …), as in the community ban list
+
+            listed.add(user)
+            expires_at = None
+
+            if (row.get("reason") or "").lower().startswith("trader") and \
+                    user not in self.get_trader_names() and user not in never:
+                self.settings["traders"].append(user)       # kept banned by the Trader List
+                self.known_traders.add(user)
+
+            if row.get("ends"):
+                try:
+                    expires_at = time.mktime(time.strptime(row["ends"], "%Y-%m-%d %H:%M"))
+                except ValueError:
+                    expires_at = None
+
+            if user in never or self.database.is_active(user, category) or \
+                    (expires_at is not None and expires_at <= now):
+                skipped += 1
+                continue
+
+            reason = row.get("reason") or "Imported"
+
+            try:
+                offences = max(1, int(row.get("ban number") or 1))
+            except ValueError:
+                offences = 1
+
+            if self.settings["ban_leechers"]:
+                self.core.network_filter.ban_user(user)
+
+            if self.settings["ignore_leechers"]:
+                self.core.network_filter.ignore_user(user)
+
+            if category == "leecher":
+                if user not in self.settings["detected_leechers"]:
+                    self.settings["detected_leechers"].append(user)
+
+                self.known_leechers.add(user)
+
+            self.database.save(user, category, reason, offences, expires_at)
+            self.database.add_event(user, category, "caught", "Imported from %s: %s" % (source, reason))
+
+            if row.get("note"):
+                self.database.set_note(user, category, row["note"])
+
+            if row.get("permanent"):
+                permanent.append(user)
+
+            banned += 1
+
+        if permanent:
+            self.ban_permanently(permanent)
+
+        unbanned = 0
+
+        if self.settings["bans_import_mode"] == "Replace":
+            gone = sorted({record["user"] for record in self.database.get_active()
+                           if record["user"] not in listed})
+
+            if gone:
+                self.unban_users(gone)
+                unbanned = len(gone)
+
+        self.log("Bans from %s: banned %d, skipped %d (already banned, ended, or Never ban)%s",
+                 (source, banned, skipped, ", unbanned %d not in it (Replace)" % unbanned if unbanned else ""))
+        self.refresh_views(force=True)
+        return banned, skipped
+
+    EXPORT_KINDS = {None: ("Export Bans", "anti-leecher-bans.csv", "ban"),
+                    "permanent": ("Export Permanent Bans", "anti-leecher-permanent-bans.csv", "permanent ban"),
+                    "traders": ("Export Traders", "anti-leecher-traders.csv", "trader")}
+
+    def on_export_bans(self, parent, only=None):
+        from pynicotine.gtkgui.widgets.filechooser import FileChooserSave
+
+        FileChooserSave(
+            **dialog_owner(FileChooserSave, parent),
+            callback=lambda selected, _data: self.on_export_bans_selected(selected[0], parent, only),
+            title=self.EXPORT_KINDS[only][0], initial_file=self.EXPORT_KINDS[only][1]
+        ).present()
+
+    def on_export_bans_selected(self, path, parent, only=None):
+        try:
+            count = self.export_bans(path, only)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.show_message(parent, "Export Failed", str(error))
+            return
+
+        word = self.EXPORT_KINDS[only][2]
+        self.log("Exported %d %ss to %s", (count, word, path))
+        self.show_message(parent, "Export Done", "Saved %d " + word + "%s to %s.\n\nImport Bans… reads it back, here "
+                          "or in another Nicotine+." % (count, "" if count == 1 else "s", path))
+
+    def on_import_bans(self, parent):
+        from pynicotine.gtkgui.widgets.filechooser import FileChooser
+
+        FileChooser(
+            **dialog_owner(FileChooser, parent),
+            callback=lambda selected, _data: self.on_import_bans_selected(selected[0], parent),
+            title="Import Bans"
+        ).present()
+
+    def on_import_bans_selected(self, path, parent):
+        try:
+            banned, skipped = self.import_bans(path)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.show_message(parent, "Import Failed", "Couldn't read %s: %s" % (path, error))
+            return
+
+        self.show_message(parent, "Imported", "Banned %d user%s.%s" % (
+            banned, "" if banned == 1 else "s",
+            " Skipped %d: already banned, their ban has ended, or on the Never ban list." % skipped
+            if skipped else ""))
 
     def on_export(self, _button, form, parent):
         from pynicotine.gtkgui.widgets.filechooser import FileChooserSave
@@ -3944,6 +5022,11 @@ class Plugin(BasePlugin):
             self.output(self.format_status())
             return True
 
+        if action == "ips":
+            for line in self.describe_ip_blocks(args.strip().partition(" ")[2]):
+                self.output(line)
+            return True
+
         if not target:
             self.output("Usage: /al %s <user>" % action)
             return False
@@ -4001,6 +5084,60 @@ class Plugin(BasePlugin):
             return True
 
         return False
+
+    def ip_blocks(self):
+        """[(ip, user)] of Nicotine+'s IP block list (Preferences → Ban List)."""
+        blocked = self.config.sections.get("server", {}).get("ipblocklist") or {}
+        return sorted(((ip, user or "") for ip, user in blocked.items()), key=lambda item: item[1].lower())
+
+    def describe_ip_blocks(self, words=""):
+        """/al ips [text]: each blocked IP, who it was, and whether Anti-Leecher banned them
+        (why, and until when). Ones whose ban has ended but stay blocked are marked ⚠️."""
+
+        wanted = str(words or "").lower().split()
+        rows = self.ip_block_rows(words)
+
+        if not rows:
+            return ["No IP blocks%s." % (" match \"%s\"" % words.strip() if wanted else "")]
+
+        lines = [self.ip_blocks_summary(rows, bool(wanted)) +
+                 " Lift one in Preferences → Ban List, or /al unban <user>."]
+        lines += ["%s  %s  %s" % (row["ip"], row["user"] or "(no user)", row["status"]) for row in rows]
+        return lines
+
+    def ip_block_rows(self, words=""):
+        """[{"ip", "user", "kind" ("active", "ended" or "yours"), "status"}], only those with
+        every word typed."""
+
+        wanted = str(words or "").lower().split()
+        rows = []
+
+        for ip, user in self.ip_blocks():
+            if wanted and not all(word in ("%s %s" % (ip, user)).lower() for word in wanted):
+                continue
+
+            records = self.database.connection.execute(
+                "SELECT * FROM bans WHERE user = ? ORDER BY active DESC", (user,)).fetchall() if user else []
+            active = [record for record in records if record["active"]]
+
+            if active:
+                record = active[0]
+                until = "forever" if not record["expires_at"] else "until " + self.format_time(record["expires_at"])
+                kind, status = "active", "🚫 %s: %s, %s" % (record["category"], record["reason"], until)
+            elif records:
+                kind, status = "ended", "⚠️ Anti-Leecher's ban has ended, but the IP is still blocked"
+            else:
+                kind, status = "yours", "blocked by you (not Anti-Leecher)"
+
+            rows.append({"ip": ip, "user": user, "kind": kind, "status": status})
+
+        return rows
+
+    @staticmethod
+    def ip_blocks_summary(rows, matching=False):
+        return "IP blocks: %d%s · %d by Anti-Leecher · %d ended but still blocked (⚠️)." % (
+            len(rows), " matching" if matching else "", sum(1 for row in rows if row["kind"] != "yours"),
+            sum(1 for row in rows if row["kind"] == "ended"))
 
     def format_status(self):
         records = self.database.get_active()
@@ -4156,6 +5293,17 @@ class Plugin(BasePlugin):
                 form.view = BanListView(self, parent, application)
                 add(page, form.view.widget)
 
+                # The rest of the ⋯ More menu: they also stay on their own pages
+                for label, callback in (
+                        ("Export Bans…", lambda: self.on_export_bans(parent)),
+                        ("Export Permanent Bans…", lambda: self.on_export_bans(parent, "permanent")),
+                        ("Import Bans…", lambda: self.on_import_bans(parent)),
+                        ("Export Settings…", lambda: self.on_export(None, form, parent)),
+                        ("Import Settings…", lambda: self.on_import(None, form, parent)),
+                        ("Reset Statistics…", lambda: form.stats.on_reset(None) if form.stats else None),
+                        ("Reset Settings to Defaults…", lambda: self.on_reset_defaults(None, form, parent))):
+                    form.view.add_more_item(label, callback)
+
             elif title == self.HISTORY_PAGE:
                 form.history = HistoryView(self, parent, application)
                 add(page, form.history.widget)
@@ -4163,6 +5311,14 @@ class Plugin(BasePlugin):
             elif title == self.STATS_PAGE:
                 form.stats = StatsView(self, parent)
                 add(page, form.stats.widget)
+
+            elif title == self.IP_PAGE:
+                form.ip_blocks = IpBlocksView(self, parent, application)
+                add(page, form.ip_blocks.widget)
+
+            elif title == self.TRADERS_PAGE:
+                form.traders = TradersView(self, parent)
+                add(page, form.traders.widget)
 
 
             for name in page_names:
@@ -4203,6 +5359,14 @@ class Plugin(BasePlugin):
         sidebar = self.build_advanced_switch(form, stack, sidebar, advanced_pages)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True, visible=True)
+        if not scrolled:
+            # Full size only in the settings window: in the main window's tab it would
+            # resize Nicotine+ itself
+            try:
+                add(content, settings_window_buttons(dialog))
+            except Exception:
+                pass
+
         add(content, self.build_settings_check(form))
         page_area = stack
 
@@ -4341,6 +5505,7 @@ class Plugin(BasePlugin):
             self.sync_detected_leechers()
             self.process_never_ban()
             self.process_permanent_bans()
+            self.process_traders()
             self.process_leech_unbans()
             self.process_size_checks()
             self.refresh_views()
@@ -4588,6 +5753,29 @@ class Plugin(BasePlugin):
             actions.append("expires in %s" % self.format_duration(ban_seconds))
 
         self.log("%s: %s. Action: %s.", (reason, user, ", ".join(actions) or "logged only"))
+
+    def reason_kind(self, record):
+        """Which Reason filter a ban record belongs to, from its saved reason."""
+
+        reason = record["reason"] or ""
+
+        if record["category"] == "slow":
+            return "slow"
+        if reason.startswith("Bot"):
+            return "bot"
+        if reason.startswith("Suspicious"):
+            return "suspicious"
+        if reason.startswith("Spoofed"):
+            return "spoofed"
+        if reason.startswith(self.DOWNLOADS_REASONS):
+            return "folders"
+        if "by hand" in reason.lower():
+            return "hand"
+        if "share list didn't arrive" in reason:
+            return "no_list"
+        if " private" in reason:
+            return "private"
+        return "leecher"
 
     def classify_ban(self, user, reason):
         """The result shown in the statistics for a ban with this reason."""
@@ -4869,13 +6057,23 @@ class Plugin(BasePlugin):
         public_size = sum(file_size(entry) for _folder_path, files in public for entry in files)
         private_folders = len(private)
         private_files = sum(len(files) for _folder_path, files in private)
+        downloads = None
+
+        if self.settings["ban_downloads_only"]:
+            fraction, name = downloads_share(public, self.settings["downloads_folder_names"])
+
+            if fraction * 100 >= self.settings["downloads_only_percent"]:
+                downloads = (fraction, name)
 
         try:
-            self.check_share_list(user, public_files, len(public), public_size, private_files, private_folders)
+            self.check_share_list(user, public_files, len(public), public_size, private_files, private_folders,
+                                  downloads)
         except Exception as error:
             self.log("Couldn't check the share list of %s: %s", (user, error))
 
-    def check_share_list(self, user, public_files, public_folders, public_size, private_files, private_folders):
+    def check_share_list(self, user, public_files, public_folders, public_size, private_files, private_folders,
+                         downloads=None):
+        """downloads: (fraction, entry) if their public files are mostly in the blocked folders."""
         pending = self.size_checks.get(user)
         self.record_share_size(user, public_size, public_files, public_folders, private_files, private_folders)
 
@@ -4884,7 +6082,7 @@ class Plugin(BasePlugin):
             self.private_counts[user] = (private_files, private_folders)
 
             try:
-                self.finish_recheck(user, public_files, public_folders, public_size)
+                self.finish_recheck(user, public_files, public_folders, public_size, downloads)
             finally:
                 self.private_counts.pop(user, None)
             return
@@ -4895,11 +6093,42 @@ class Plugin(BasePlugin):
 
         self.private_counts[user] = (private_files, private_folders)
 
+        if downloads is not None and self.is_downloads_only(user, public_files, public_folders, downloads):
+            self.private_counts.pop(user, None)
+            return
+
         try:
             # Only the public part counts
             self.check_user(user, public_files, public_folders, source="peer", shared_size=public_size)
         finally:
             self.private_counts.pop(user, None)
+
+    def describe_downloads(self, num_files, num_folders, downloads):
+        fraction, entry = downloads
+        return "%d files / %d folders, %d%% in %s" % (num_files, num_folders, round(fraction * 100), entry)
+
+    def is_downloads_only(self, user, num_files, num_folders, downloads):
+        """True if their public files are mostly in the blocked folders. Bans them, unless they were banned
+        already (then they stay banned). Only for users being checked, not ones you browse."""
+
+        state = self.probed_users.get(user)
+
+        if (state in (None, "okay") or self.is_never_ban(user) or self.is_permanently_banned(user)
+                or user in self.core.buddies.users):
+            return False
+
+        self.size_checks.pop(user, None)
+        self.last_counts[user] = (num_files, num_folders)
+        details = self.describe_downloads(num_files, num_folders, downloads)
+
+        if state == "processed_leecher":
+            self.log_routine("Share list of %s: %s. Still the blocked folder structure, so they stay banned.",
+                             (user, details))
+        else:
+            self.punish(user, "Blocked folder structure (%s)" % details,
+                        self.DOWNLOADS_REASON + details, timed=True)
+
+        return True
 
     def is_spoofing(self, user, pending, real_files, real_folders):
         """True if the server shows far more than their share list has. Bans them, unless
@@ -4935,10 +6164,14 @@ class Plugin(BasePlugin):
             self.log_routine("Rechecking %s…", user)
             self.core.userbrowse.request_user_shares(user)
 
-    def judge_shares(self, user, num_files, num_folders, shared_size):
+    def judge_shares(self, user, num_files, num_folders, shared_size, downloads=None):
         """None if the share list passes the current rules, otherwise (log reason, saved reason)."""
 
         counts = self.describe_counts(user, num_files, num_folders)
+
+        if downloads is not None:
+            details = self.describe_downloads(num_files, num_folders, downloads)
+            return "Blocked folder structure (%s)" % details, self.DOWNLOADS_REASON + details
 
         if self.is_sus_counts(num_files, num_folders):
             return "Suspicious share pattern (%s)" % counts, "Suspicious pattern: %s" % counts
@@ -4954,9 +6187,9 @@ class Plugin(BasePlugin):
 
         return None
 
-    def finish_recheck(self, user, num_files, num_folders, shared_size):
+    def finish_recheck(self, user, num_files, num_folders, shared_size, downloads=None):
         self.last_counts[user] = (num_files, num_folders)
-        verdict = self.judge_shares(user, num_files, num_folders, shared_size)
+        verdict = self.judge_shares(user, num_files, num_folders, shared_size, downloads)
         summary = "%s (%s)" % (self.describe_counts(user, num_files, num_folders), self.format_size(shared_size))
         banned = self.database.is_active(user, "leecher")
 
