@@ -1,0 +1,43 @@
+name: Ban list submission
+description: Suggest a Soulseek user for the community ban list (community/ban-list.csv)
+title: "Ban list: <username>"
+labels: ["ban list"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The community ban list is maintained by its users. A maintainer checks each submission before it's added.
+        Only submit users you've seen leeching, trading without sharing, running a bot or spoofing their shares yourself.
+  - type: input
+    id: username
+    attributes:
+      label: Username(s)
+      description: One or more Soulseek usernames, separated by commas
+    validations:
+      required: true
+  - type: dropdown
+    id: reason
+    attributes:
+      label: Reason
+      options:
+        - Leecher (shares nothing or too little)
+        - Trader (trades files but doesn't share)
+        - Bot
+        - Spoofed share counts
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: What you saw
+      description: e.g. their share count, chat messages asking to trade, what they downloaded. No personal details beyond the username.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Check
+      options:
+        - label: I saw this myself, and the username is spelled exactly as on Soulseek
+          required: true
