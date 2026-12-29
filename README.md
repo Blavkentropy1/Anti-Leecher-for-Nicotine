@@ -1,4 +1,4 @@
-## What is this?
+# Anti-Leecher for Nicotine+
 
 A **personal plugin** for [Nicotine+](https://github.com/Nicotine-Plus/nicotine-plus).
 When someone queues a download from you, it checks how much they share. If it's not enough, it acts.
@@ -26,12 +26,7 @@ It comes set up with a **recommended setup** that works for most people. The bas
 > [!WARNING]
 > **Nicotine+ 3.4 (development builds, e.g. 3.4.0.dev2):** support is new and may not be stable yet. 3.4 changed parts of Nicotine+ the plugin relies on, and later 3.4 builds may change more. The settings window, Statistics, dialogs, the right-click menu and share list checks have been fixed and tested, but not yet over a long time with real traffic. If Nicotine+ shows an error or quits, please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues) with the error text. Nicotine+ 3.3 is the tested and recommended version.
 
-## Why?
-
-Because this is **Soulseek, not Soul-take**.
-If you're here just to download and not contribute, go use Spotify or rip YouTube.
-
-## Installation
+## Setup
 
 1. Copy the `Anti-Leecher-for-Nicotine` folder into your Nicotine+ plugins folder:
    - **Linux / macOS:** `~/.local/share/nicotine/plugins/`
@@ -44,6 +39,11 @@ Keep the folder name free of spaces. Nicotine+ can't save the plugin's settings 
 **Updating:** replace the plugin folder with the new one, then restart Nicotine+ (or turn the plugin off and on in **Preferences → Plugins**). Your settings, bans, history and statistics are kept, since they aren't stored in the plugin folder (see [Where your data is kept](#where-your-data-is-kept)).
 
 > Don't run this alongside AL++ or another copy of Anti-Leecher. They'd act on the same users and undo each other's work.
+
+## Why?
+
+Because this is **Soulseek, not Soul-take**.
+If you're here just to download and not contribute, go use Spotify or rip YouTube.
 
 ## The recommended setup
 
@@ -154,7 +154,25 @@ The other pages in the menu hold the settings (see [Settings](#settings) below).
 
 Turn off **Show the Anti-Leecher tab in the main window** on the **Other** page (Advanced) and click **Apply**. The settings are still in **Preferences → Plugins → Anti-Leecher for Nicotine → Settings**, which has the same pages. Turn the option back on there to get the tab back.
 
-## Chat commands
+## Export and import
+
+On the **Other** page (Advanced):
+
+- **Export…** saves every setting and list to a `.json` file, including changes you haven't applied yet. Tick **Also back up the ban database** to save a copy of the database (bans, timers, History, files wanted, share sizes) next to it.
+- **Import…** shows the file's settings in the pages and adds the list entries you don't have yet. Nothing is removed from your lists. Check the pages, then click **Apply** to keep them (or **Undo** to drop them). Files exported by older versions, which only held the lists, can be imported too.
+
+### Bans (CSV)
+
+In the **⋯ More** menu on Detected users:
+
+- **Export Bans…** saves everyone banned now to a `.csv` file, for a spreadsheet, a backup or to share with a friend: `user, kind, reason, ban number, ends, permanent, note`. **Export Permanent Bans…** saves only bans with no end date (not traders); **Export Traders…** on the Traders page only the traders.
+- **Import Bans…** bans everyone in such a file who isn't banned yet, with the same reason, ban number and end time; bans that have ended are skipped, and so is anyone on your Never ban list. A file you make yourself only needs a `user` column. A reason starting with *Trader* puts them on the Traders list.
+- **Notes in a bans file:** lines starting with `#` are skipped on import, so you can write notes in a file you share.
+- **Importing bans** (Lists page): **Add to my bans** keeps everyone you've banned; **Replace** unbans everyone who isn't in the file.
+
+To restore a database backup: turn the plugin off, replace `anti_leecher.db` in your Nicotine+ data folder with the backup, and turn the plugin on again.
+
+## Commands
 
 Type these in any chat room or private chat. In a private chat you can leave out the username to mean the person you're talking to.
 
@@ -169,6 +187,8 @@ Type these in any chat room or private chat. In a private chat you can leave out
 | `/al never username` | Add them to the Never ban list, which also lifts their ban. |
 
 `/antileecher` works too, and the commands are listed in `/help`. The replies are only shown to you.
+
+`/al help` lists these in Nicotine+. The replies are only shown to you.
 
 ## Settings
 
@@ -278,24 +298,6 @@ For example, `^[a-z]+[A-Z][a-z]+[0-9]{4}$` matches names like `quietRiver4821`. 
 | Open a chat tab when a message is sent to a leecher or slow user | |
 | Export… / Import… | See below. |
 
-## Export and import
-
-On the **Other** page (Advanced):
-
-- **Export…** saves every setting and list to a `.json` file, including changes you haven't applied yet. Tick **Also back up the ban database** to save a copy of the database (bans, timers, History, files wanted, share sizes) next to it.
-- **Import…** shows the file's settings in the pages and adds the list entries you don't have yet. Nothing is removed from your lists. Check the pages, then click **Apply** to keep them (or **Undo** to drop them). Files exported by older versions, which only held the lists, can be imported too.
-
-### Bans (CSV)
-
-In the **⋯ More** menu on Detected users:
-
-- **Export Bans…** saves everyone banned now to a `.csv` file, for a spreadsheet, a backup or to share with a friend: `user, kind, reason, ban number, ends, permanent, note`. **Export Permanent Bans…** saves only bans with no end date (not traders); **Export Traders…** on the Traders page only the traders.
-- **Import Bans…** bans everyone in such a file who isn't banned yet, with the same reason, ban number and end time; bans that have ended are skipped, and so is anyone on your Never ban list. A file you make yourself only needs a `user` column. A reason starting with *Trader* puts them on the Traders list.
-- **Community ban list:** [`community/ban-list.csv`](community/ban-list.csv) is a list maintained by the plugin's users; import it with **Import Bans…**. To suggest someone, [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues/new/choose) with the **Ban list submission** form: the username, the reason and what you saw. A maintainer checks each one before it's added. Lines starting with `#` in a bans file are notes and are skipped.
-- **Importing bans** (Lists page): **Add to my bans** keeps everyone you've banned; **Replace** unbans everyone who isn't in the file.
-
-To restore a database backup: turn the plugin off, replace `anti_leecher.db` in your Nicotine+ data folder with the backup, and turn the plugin on again.
-
 ## Where your data is kept
 
 Your bans, timers, History and Statistics are in `anti_leecher.db` in the Nicotine+ data folder, **not** the plugin folder, so updating the plugin can't delete them:
@@ -319,6 +321,14 @@ Your settings are saved by Nicotine+ in its own config file, like any other plug
 macOS and GTK 3 haven't been tested yet. Please [open an issue](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine/issues), with the error text if there is one, if something doesn't work.
 
 Nicotine+ has no official way for plugins to add a tab or a settings menu, so the plugin adds them itself. If a Nicotine+ update breaks that, the plugin logs a message and keeps working: banning, timers and chat commands carry on, and the settings fall back to Nicotine+'s normal list in **Preferences → Plugins**.
+
+## Tests
+
+```
+python3 tests/test_anti_leecher.py
+```
+
+They use a stand-in for Nicotine+, so they need no Soulseek connection and change nothing. Their temporary files are removed when they finish.
 
 ## FAQ
 
@@ -379,7 +389,7 @@ Nicotine+ has no official way for plugins to add a tab or a settings menu, so th
 - **BlavkEntropy1**: author.
 - **C0unt_Zer0**: bot detection and minimum speed check, from AL++.
 
-## License
+## Licence
 
 [GPLv3](LICENSE). You're free to use, modify and share this plugin. If you share it, modified or not, it must stay under GPLv3 and include the source.
 Based on the Leech Detector plugin that ships with Nicotine+ (© Nicotine+ Contributors, quinox).

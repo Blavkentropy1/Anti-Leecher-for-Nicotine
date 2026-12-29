@@ -101,6 +101,8 @@ class BanDatabase:
         );
         CREATE INDEX IF NOT EXISTS seen_by_time ON seen (time);
         CREATE INDEX IF NOT EXISTS events_by_type ON events (event, category, time);
+        -- One user's events (the History list, /al why): without it, each user's look reads them all
+        CREATE INDEX IF NOT EXISTS events_by_user ON events (user, category, event, time);
         PRAGMA user_version = 1;
     """
 
@@ -2854,8 +2856,38 @@ class MainTab:
         self.plugin.main_tab = None
 
 
+def suite_command(plugin, short, args, usage, status=True):
+    """The words every plugin's chat command knows. "help": what it can do (usage: pairs of
+    words and what they do; "" is the command alone). "status": the lines Telegram Notify's
+    /status shows for it, unless status is False (a plugin whose own status says more).
+    Returns True when it answered."""
+
+    word = str(args or "").strip().lower()
+    name = getattr(plugin, "PLUGIN_NAME", None) or getattr(plugin, "human_name", None) or "/" + short
+
+    if word in ("help", "?"):
+        plugin.output("%s, what /%s can do:" % (name, short))
+
+        for words, what in tuple(usage) + (() if not status else (("status", "how it's doing, in a line or two"),)) \
+                + (("help", "this list"),):
+            plugin.output("  /%s%s: %s" % (short, " " + words if words else "", what))
+
+        return True
+
+    if word == "status" and status:
+        lines = plugin.status_lines() if hasattr(plugin, "status_lines") else []
+
+        for line in lines or ["%s: nothing to say yet." % name]:
+            plugin.output(line)
+
+        return True
+
+    return False
+
+
 class Plugin(BasePlugin):
 
+    suite_kind = "anti_leecher"     # how the other plugins find this one (find_plugin())
     PLACEHOLDERS = {
         "%files%": "num_files",
         "%folders%": "num_folders",
@@ -3182,7 +3214,7 @@ class Plugin(BasePlugin):
                 "callback": self.al_command,
                 "description": "Anti-Leecher: show status, the IP blocks, why a user was caught, ban as a "
                                "leecher, ban permanently, unban or never ban them",
-                "parameters": ["<status|ips|why|recheck|leech|ban|unban|never>", "[user]"]
+                "parameters": ["<status|ips|why|recheck|leech|ban|unban|never|help>", "[user]"]
             }
         }
 
@@ -4541,6 +4573,50 @@ class Plugin(BasePlugin):
         if not changed:
             self.show_message(parent, "Already the Defaults", "Every option is already set to the default.")
 
+    MARKED_TYPES = ("int", "integer", "float", "bool", "dropdown", "radio")
+
+    def changed_mark(self, form, name):
+        """Under a number, switch or choice you changed: its default, and ↺ Default to put it
+        back in the form (saved with the rest). As in the other plugins' settings. None if
+        it's as the default (or a list or text: no sensible default)."""
+
+        from gi.repository import Gtk
+
+        data = self.metasettings.get(name) or {}
+        default = self.default_settings.get(name)
+
+        if data.get("type") not in self.MARKED_TYPES or name not in self.default_settings \
+                or name in self.KEPT_ON_RESET or self.settings.get(name) == default:
+            return None
+
+        def shown(value):
+            if data.get("type") == "bool":
+                return "on" if value else "off"
+            if data.get("type") == "radio":
+                choices = data.get("options") or []
+                return choices[value] if isinstance(value, int) and 0 <= value < len(choices) else str(value)
+            return str(value)
+
+        box = Gtk.Box(spacing=8, margin_start=6, visible=True)
+        label = Gtk.Label(label="✎ Changed · the default is %s" % shown(default), xalign=0, visible=True)
+        label.get_style_context().add_class("dim-label")
+        button = Gtk.Button(label="↺ Default", visible=True, tooltip_text="Back to the default (saved with the rest)")
+
+        def on_default(*_args):
+            widget = form.dialog.option_widgets.get(name)
+
+            if widget is not None:
+                self.set_option(widget, form.read(name), default)
+                label.set_label("↺ Back to the default (%s): saved with the rest" % shown(default))
+                button.set_visible(False)
+
+        button.connect("clicked", on_default)
+
+        for widget in (label, button):
+            (box.append if hasattr(box, "append") else box.add)(widget)
+
+        return box
+
     def reset_to_defaults(self, form):
         """Shows the default of every option in the form, like an import. Nothing is saved
         until the user clicks Apply. Returns how many options changed."""
@@ -4661,7 +4737,7 @@ class Plugin(BasePlugin):
             category = "slow" if row.get("kind") == "slow" else "leecher"
 
             if not user or user.startswith("#"):
-                continue        # a note line (# …), as in the community ban list
+                continue        # a note line (# …)
 
             listed.add(user)
             expires_at = None
@@ -5007,7 +5083,21 @@ class Plugin(BasePlugin):
 
     # Chat commands #
 
+    COMMAND_HELP = (
+        ('status', 'bans, IP blocks and what it caught lately'),
+        ('ips', 'the IP blocks'),
+        ('why <user>', 'why a user was caught'),
+        ('recheck <user>', 'check their shares again'),
+        ('leech <user>', 'ban as a leecher'),
+        ('ban <user>', 'ban permanently'),
+        ('unban <user>', 'lift a ban'),
+        ('never <user>', 'never ban them'),
+    )
+
     def al_command(self, args, user=None, room=None):
+        if suite_command(self, "al", args, self.COMMAND_HELP, status=False):
+            return
+
         """/al status, /al why <user>, /al recheck <user>, /al leech <user>, /al ban <user>, /al unban <user>,
         /al never <user>. In a private
         chat, the user defaults to the person you're chatting with."""
@@ -5138,6 +5228,15 @@ class Plugin(BasePlugin):
         return "IP blocks: %d%s · %d by Anti-Leecher · %d ended but still blocked (⚠️)." % (
             len(rows), " matching" if matching else "", sum(1 for row in rows if row["kind"] != "yours"),
             sum(1 for row in rows if row["kind"] == "ended"))
+
+    def status_lines(self):
+        """For Telegram Notify's /status."""
+
+        if self.database is None:
+            return []
+
+        records = self.database.get_active()
+        return ["🛡 Anti-Leecher: %d banned now" % len(records)]
 
     def format_status(self):
         records = self.database.get_active()
@@ -5332,6 +5431,10 @@ class Plugin(BasePlugin):
                     add(page, heading)
 
                 add(page, widgets[name])
+                mark = self.changed_mark(form, name)
+
+                if mark is not None:
+                    add(page, mark)
 
                 if name in self.SETTINGS_NOTES:
                     note = Gtk.Label(label=self.SETTINGS_NOTES[name], xalign=0, wrap=True, margin_end=12,

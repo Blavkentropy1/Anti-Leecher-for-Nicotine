@@ -1,8 +1,19 @@
 # Changes
 
+## 29 December 2026
+
+- No community ban list after all: the list file and its submission form are gone. Export Bans… and Import Bans… are still there for sharing with a friend.
+- `/al help` lists the commands.
+- Shows as "Anti-Leecher" in Nicotine+'s plugin list and log (it was "Anti-Leecher for Nicotine"). Your settings are kept.
+- The log lines are tidier (Nicotine+ already puts the plugin's name at the start of each line).
+- The README is reordered: Setup, then the tab, Commands, Settings, Where your data is kept, Compatibility, Tests, Licence.
+- Settings you changed are marked: under each number, switch or choice that isn't the default, "✎ Changed · the default is …" and a ↺ Default button that puts it back in the window (saved with the rest). Lists and text (artists, tokens, addresses) aren't marked.
+- Can say how many are banned to another plugin that asks (status_lines()), e.g. a Telegram bot's /status. Anti-Leecher itself needs no other plugin.
+- The History list opens faster: a database index for one user's events (on a real database, its look-up went from 116 ms to 2 ms; /al why is quicker too).
+
 ## 27 December 2026
 
-- Community ban list (community/ban-list.csv), maintained by users through the Ban list submission issue form. Lines starting with # in a bans file are notes, skipped on import.
+- Lines starting with # in a bans file are notes, skipped on import.
 - Traders page: typing a note works smoothly (the list no longer redraws under you; the note saves when you pause).
 - Traders page (sidebar): add people who trade but don't share by hand, each with a note you can change; Remove unbans them. Export Traders… saves only them.
 - ⋯ More → Export Permanent Bans…: only bans with no end date (not traders).
